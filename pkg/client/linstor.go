@@ -2777,7 +2777,7 @@ func linstorSnapshotToCSISnapshots(lsnap *lapi.Snapshot) ([]*volume.Snapshot, er
 	var snaps []*volume.Snapshot
 
 	for _, vd := range lsnap.VolumeDefinitions {
-		snapSizeBytes := int64(lsnap.VolumeDefinitions[0].SizeKib) * KiB
+		snapSizeBytes := int64(vd.SizeKib) * KiB
 
 		if vd.VolumeNumber != 0 && vd.VolumeDefinitionProps[linstor.PropertyCSIVolumeName] == "" {
 			// This VD is neither a regular volume snapshot (VN 0), nor a consistency group snapshot, skipping

@@ -925,6 +925,11 @@ func TestLinstorSnapshotToCSIConsistencyGroup(t *testing.T) {
 		}
 	}
 
+	sized := func(vd lapi.SnapshotVolumeDefinition, sizeKib uint64) lapi.SnapshotVolumeDefinition {
+		vd.SizeKib = sizeKib
+		return vd
+	}
+
 	cases := []struct {
 		name string
 		snap *lapi.Snapshot
@@ -948,6 +953,28 @@ func TestLinstorSnapshotToCSIConsistencyGroup(t *testing.T) {
 					VolumeNumber: 1,
 				},
 				SizeBytes:              1024 * 1024,
+				ReadyToUse:             true,
+				PartOfConsistencyGroup: true,
+			},
+		}},
+		{"consistency group members of different sizes", makeSnap(sized(tagged(0, "pvc-root"), 10*1024*1024), sized(tagged(1, "pvc-data"), 5*1024*1024)), []*volume.Snapshot{
+			{
+				SnapshotId: volume.SnapshotId{
+					SnapshotName: "snap",
+					SourceName:   "res",
+					VolumeNumber: 0,
+				},
+				SizeBytes:              10 * 1024 * 1024 * 1024,
+				ReadyToUse:             true,
+				PartOfConsistencyGroup: true,
+			},
+			{
+				SnapshotId: volume.SnapshotId{
+					SnapshotName: "snap",
+					SourceName:   "res",
+					VolumeNumber: 1,
+				},
+				SizeBytes:              5 * 1024 * 1024 * 1024,
 				ReadyToUse:             true,
 				PartOfConsistencyGroup: true,
 			},
