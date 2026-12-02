@@ -1344,6 +1344,10 @@ func (d *Driver) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsReques
 
 // GetSnapshot https://github.com/container-storage-interface/spec/blob/v1.13.0/spec.md#getsnapshot
 func (d *Driver) GetSnapshot(ctx context.Context, req *csi.GetSnapshotRequest) (*csi.GetSnapshotResponse, error) {
+	if req.GetSnapshotId() == "" {
+		return nil, missingAttr("GetSnapshot", "", "SnapshotId")
+	}
+
 	snaps, err := d.linstorClient.FindSnapsByID(ctx, req.GetSnapshotId())
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to find snapshot: %v", err)
@@ -1445,6 +1449,10 @@ func (d *Driver) ControllerExpandVolume(ctx context.Context, req *csi.Controller
 
 // ControllerGetVolume https://github.com/container-storage-interface/spec/blob/v1.13.0/spec.md#controllergetvolume
 func (d *Driver) ControllerGetVolume(ctx context.Context, req *csi.ControllerGetVolumeRequest) (*csi.ControllerGetVolumeResponse, error) {
+	if req.GetVolumeId() == "" {
+		return nil, missingAttr("ControllerGetVolume", req.GetVolumeId(), "VolumeId")
+	}
+
 	vol, err := d.linstorClient.FindByID(ctx, req.GetVolumeId())
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to find volume '%s': %v", req.GetVolumeId(), err)
