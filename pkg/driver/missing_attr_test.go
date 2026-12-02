@@ -6,6 +6,8 @@ import (
 
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // TestMissingAttrNamesTheMissingArgument drives the real CSI entry points with one required
@@ -38,6 +40,22 @@ func TestMissingAttrNamesTheMissingArgument(t *testing.T) {
 		})
 		assert.ErrorContains(t, err, "failed for pvc-11111111-2222-3333-4444-555555555555")
 		assert.NotContains(t, err.Error(), "an unknown volume")
+	})
+
+	t.Run("ControllerGetVolume rejects an empty VolumeId", func(t *testing.T) {
+		_, err := d.ControllerGetVolume(ctx, &csi.ControllerGetVolumeRequest{
+			VolumeId: "",
+		})
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
+		assert.ErrorContains(t, err, "ControllerGetVolume failed for an unknown volume: it requires a VolumeId")
+	})
+
+	t.Run("GetSnapshot rejects an empty SnapshotId", func(t *testing.T) {
+		_, err := d.GetSnapshot(ctx, &csi.GetSnapshotRequest{
+			SnapshotId: "",
+		})
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
+		assert.ErrorContains(t, err, "it requires a SnapshotId and none was provided")
 	})
 
 	t.Run("ValidateVolumeCapabilities spells VolumeId like its siblings", func(t *testing.T) {
