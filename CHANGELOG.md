@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Snapshots in a consistency group report the size of their own volume instead of
+  the size of the group's first volume, so they can be restored into a PVC of the
+  original size.
+
 ## [1.13.3] - 2026-11-26
 
 ### Changed
