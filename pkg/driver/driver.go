@@ -1396,13 +1396,16 @@ func (d *Driver) ControllerExpandVolume(ctx context.Context, req *csi.Controller
 		return nil, missingAttr("ControllerExpandVolume", req.GetVolumeId(), "VolumeId")
 	}
 
+	if req.GetCapacityRange() == nil {
+		return nil, missingAttr("ControllerExpandVolume", req.GetVolumeId(), "CapacityRange")
+	}
+
 	existingVolume, err := d.linstorClient.FindByID(ctx, req.GetVolumeId())
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "ControllerExpandVolume - get resource-definitions %s failed: %v", req.GetVolumeId(), err)
 	}
 	if existingVolume == nil {
-		// Volume doesn't exist, and that's the point of this call after all.
-		return nil, status.Errorf(codes.Internal,
+		return nil, status.Errorf(codes.NotFound,
 			"ControllerExpandVolume - resource-definitions %s not found", req.GetVolumeId())
 	}
 	d.log.WithFields(logrus.Fields{
