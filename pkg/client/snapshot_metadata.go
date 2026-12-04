@@ -1,0 +1,320 @@
+package client
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"slices"
+	"time"
+
+	lapiconsts "github.com/LINBIT/golinstor"
+	lapi "github.com/LINBIT/golinstor/client"
+
+	"github.com/piraeusdatastore/linstor-csi/pkg/linstor/util"
+	"github.com/piraeusdatastore/linstor-csi/pkg/volume"
+)
+
+const (
+	// cbtPageSize is the number of extents requested per page. It does not
+	// depend on the max_results of a SnapshotMetadata request, which the driver
+	// applies when it splits the ranges into responses.
+	cbtPageSize = 10000
+	// cbtFinishTimeout bounds closing a CBT session, which also runs after the
+	// request was cancelled.
+	cbtFinishTimeout = 2 * time.Minute
+)
+
+// SnapAllocated calls send with the ranges of a CBT snapshot that may hold
+// data, from startOffset on, one LINSTOR page at a time.
+func (s *Linstor) SnapAllocated(ctx context.Context, snap *volume.SnapshotId, startOffset int64, send func(volumeSize int64, ranges []volume.BlockRange) error) error {
+	return s.snapRanges(ctx, snap, lapi.CbtExtentsModeZero, "", startOffset, send)
+}
+
+// snapRanges opens a CBT session on the snapshot and calls send with the ranges
+// of each page that has any. In mode dirty the changes must be relative to
+// baseCbtID. Once started, the session is finished on return.
+func (s *Linstor) snapRanges(ctx context.Context, snap *volume.SnapshotId, mode lapi.CbtExtentsMode, baseCbtID string, startOffset int64, send func(volumeSize int64, ranges []volume.BlockRange) error) error {
+	if snap.Type != volume.SnapshotTypeInCluster {
+		return &CbtUnavailableError{Snapshot: snap.String(), Reason: "only in-cluster snapshots track changed blocks"}
+	}
+
+	if startOffset < 0 {
+		return &OffsetOutOfRangeError{Offset: startOffset}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	node, err := s.cbtSessionNode(ctx, snap)
+	if err != nil {
+		return err
+	}
+
+	if err := s.startCbtSession(ctx, snap, node); err != nil {
+		return err
+	}
+
+	// open is true while the session is ours to finish. After a failed start,
+	// startCbtSession has already decided that. LINSTOR has one session per
+	// snapshot and no owner, so this is best effort.
+	open := true
+
+	defer func() {
+		if !open {
+			return
+		}
+
+		if err := nil404(s.finishCbtSession(ctx, snap)); err != nil {
+			s.log.WithError(err).WithField("snapshot", snap.String()).Error("failed to finish CBT session")
+		}
+	}()
+
+	offset := startOffset
+	restarted := false
+	volumeSize := int64(-1)
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		page, err := s.client.Resources.GetCbtExtents(ctx, snap.SourceName, snap.SnapshotName, snap.VolumeNumber, &lapi.CbtExtentsOpts{
+			StartOffset: offset,
+			MaxExtents:  cbtPageSize,
+			Mode:        mode,
+		})
+		// A broken session looks like a missing one, and a session someone
+		// else finished during the request answers FAIL_IN_USE.
+		broken := errors.Is(err, lapi.NotFoundError) || errors.Is(err, lapi.ApiCallRcErr(lapiconsts.FailInUse))
+		if broken && !restarted {
+			// Finish it and start a new one, once. If the finish fails, the
+			// session stays ours and the deferred finish tries again.
+			restarted = true
+
+			if err := nil404(s.finishCbtSession(ctx, snap)); err != nil {
+				return fmt.Errorf("failed to finish broken CBT session on snapshot %s: %w", snap, err)
+			}
+
+			open = false
+
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+
+			if err := s.startCbtSession(ctx, snap, node); err != nil {
+				return err
+			}
+
+			open = true
+
+			continue
+		}
+
+		switch {
+		case errors.Is(err, lapi.ApiCallRcErr(lapiconsts.FailCbtFullBackupRequired)):
+			reason := "the snapshot has no tracking interval to compare with"
+			if mode == lapi.CbtExtentsModeZero {
+				reason = "LINSTOR does not know which ranges were never written"
+			}
+
+			return &CbtUnavailableError{Snapshot: snap.String(), Reason: reason}
+		case broken:
+			// Not wrapping NotFoundError: the snapshot exists, its session broke twice.
+			return fmt.Errorf("CBT session on snapshot %s broke again after a restart", snap)
+		case err != nil:
+			return fmt.Errorf("failed to get CBT extents of snapshot %s from offset %d: %w", snap, offset, err)
+		}
+
+		if volumeSize < 0 {
+			if offset > page.VolumeSize {
+				return &OffsetOutOfRangeError{Offset: offset, VolumeSize: page.VolumeSize}
+			}
+
+			volumeSize = page.VolumeSize
+		}
+
+		if mode != lapi.CbtExtentsModeZero && page.BaseCbtId != baseCbtID {
+			return &CbtUnavailableError{Snapshot: snap.String(), Reason: fmt.Sprintf("its changes are relative to %q, not to the base %q", page.BaseCbtId, baseCbtID)}
+		}
+
+		if err := checkCbtPage(page, offset, volumeSize); err != nil {
+			return fmt.Errorf("unexpected CBT extents of snapshot %s from offset %d: %w", snap, offset, err)
+		}
+
+		if ranges := cbtRanges(page.Extents, mode); len(ranges) > 0 {
+			if err := send(volumeSize, ranges); err != nil {
+				return err
+			}
+		}
+
+		if page.NextOffset == 0 {
+			return nil
+		}
+
+		offset = page.NextOffset
+	}
+}
+
+// checkCbtPage verifies that a page covers [offset, next offset) without gaps,
+// or up to the end of the volume on the last page. A range missing from a
+// page would silently leave it out of a backup.
+func checkCbtPage(page lapi.CbtExtents, offset, volumeSize int64) error {
+	if page.VolumeSize != volumeSize {
+		return fmt.Errorf("volume size changed from %d to %d", volumeSize, page.VolumeSize)
+	}
+
+	end := page.NextOffset
+	if end == 0 {
+		end = volumeSize
+	} else if end <= offset {
+		return fmt.Errorf("next offset %d does not move past %d", end, offset)
+	}
+
+	at := offset
+
+	for _, e := range page.Extents {
+		if e.Start != at || e.Length <= 0 {
+			return fmt.Errorf("extent [%d, +%d) does not continue at %d", e.Start, e.Length, at)
+		}
+
+		at += e.Length
+	}
+
+	if at != end {
+		return fmt.Errorf("extents end at %d, not at %d", at, end)
+	}
+
+	return nil
+}
+
+// cbtSessionNode checks that the snapshot can serve a CBT session for its
+// volume and returns an online node that holds the snapshot and a diskful
+// replica of its resource, so that LINSTOR adds no diskless replica.
+func (s *Linstor) cbtSessionNode(ctx context.Context, snap *volume.SnapshotId) (string, error) {
+	lsnap, err := s.client.Resources.GetSnapshot(ctx, snap.SourceName, snap.SnapshotName)
+	if err != nil {
+		return "", fmt.Errorf("failed to get snapshot %s: %w", snap, err)
+	}
+
+	switch {
+	case slices.Contains(lsnap.Flags, lapiconsts.FlagDelete):
+		return "", fmt.Errorf("snapshot %s is being deleted: %w", snap, lapi.NotFoundError)
+	case !slices.Contains(lsnap.Flags, lapiconsts.FlagSuccessful):
+		return "", &CbtUnavailableError{Snapshot: snap.String(), Reason: "the snapshot was not created successfully"}
+	case !slices.Contains(lsnap.Flags, lapiconsts.FlagCbt):
+		return "", &CbtUnavailableError{Snapshot: snap.String(), Reason: "it was not created with changed block tracking"}
+	case !slices.ContainsFunc(lsnap.VolumeDefinitions, func(v lapi.SnapshotVolumeDefinition) bool { return int(v.VolumeNumber) == snap.VolumeNumber }):
+		// Checked before the session, whose start copies a thick snapshot.
+		return "", fmt.Errorf("snapshot %s has no volume %d: %w", snap, snap.VolumeNumber, lapi.NotFoundError)
+	}
+
+	resources, err := s.client.Resources.GetAll(ctx, snap.SourceName)
+	if err != nil {
+		return "", fmt.Errorf("failed to list resources of %s: %w", snap.SourceName, err)
+	}
+
+	nodes := slices.DeleteFunc(util.DeployedDiskfullyNodes(resources), func(node string) bool {
+		return !slices.Contains(lsnap.Nodes, node)
+	})
+	if len(nodes) == 0 {
+		return "", &CbtUnavailableError{Snapshot: snap.String(), Reason: "no node holds both the snapshot and a diskful replica"}
+	}
+
+	slices.Sort(nodes)
+
+	for _, node := range nodes {
+		if err := s.NodeAvailable(ctx, node); err != nil {
+			s.log.WithField("node", node).WithError(err).Debug("node is not available for a CBT session")
+			continue
+		}
+
+		return node, nil
+	}
+
+	return "", &CbtNodeUnavailableError{Snapshot: snap.String(), Nodes: nodes}
+}
+
+func (s *Linstor) startCbtSession(ctx context.Context, snap *volume.SnapshotId, node string) error {
+	_, err := s.client.Resources.StartCbtSession(ctx, snap.SourceName, snap.SnapshotName, node)
+	if err == nil {
+		return nil
+	}
+
+	var opErr *net.OpError
+
+	switch {
+	case errors.Is(err, lapi.ApiCallRcErr(lapiconsts.FailInUse)):
+		// The session belongs to another caller.
+		return &CbtSessionBusyError{Snapshot: snap.String()}
+	case errors.Is(err, lapi.ApiCallRcErr(lapiconsts.FailCbtFullBackupRequired)):
+		// Checked before LINSTOR records a session.
+		return &CbtUnavailableError{Snapshot: snap.String(), Reason: err.Error()}
+	case errors.As(err, &opErr) && opErr.Op == "dial":
+		// The request never reached LINSTOR.
+		return fmt.Errorf("failed to start CBT session on snapshot %s: %w", snap, err)
+	}
+
+	// LINSTOR records the session before it creates the temporary resource and
+	// keeps it if its cleanup fails, and without an answer it may still create
+	// it. If that start had failed with FAIL_IN_USE, this closes another
+	// caller's session, which that caller restarts once.
+	if ferr := nil404(s.finishCbtSession(ctx, snap)); ferr != nil {
+		s.log.WithError(ferr).WithField("snapshot", snap.String()).Error("failed to finish CBT session")
+	}
+
+	switch {
+	case errors.Is(err, lapi.ApiCallRcErr(lapiconsts.FailCbtNotSupported)):
+		return &CbtUnavailableError{Snapshot: snap.String(), Reason: err.Error()}
+	case errors.Is(err, lapi.NotFoundError):
+		// Not wrapped: the snapshot was just found, and this 404 may as well
+		// stand for a missing node or storage pool.
+		return fmt.Errorf("failed to start CBT session on snapshot %s: LINSTOR answered 404", snap)
+	}
+
+	return fmt.Errorf("failed to start CBT session on snapshot %s: %w", snap, err)
+}
+
+// finishCbtSession closes the session with a context of its own, so it also
+// runs when ctx was cancelled. A session left open keeps a temporary resource
+// and blocks the deletion of the snapshot.
+func (s *Linstor) finishCbtSession(ctx context.Context, snap *volume.SnapshotId) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cbtFinishTimeout)
+	defer cancel()
+
+	return s.client.Resources.FinishCbtSession(ctx, snap.SourceName, snap.SnapshotName)
+}
+
+// cbtRanges returns the byte ranges of one page of extents that a client has
+// to read: in mode zero the ranges that may hold data, in mode dirty the ranges
+// that changed since the previous CBT snapshot. Neighboring ranges are merged.
+func cbtRanges(extents []lapi.CbtExtent, mode lapi.CbtExtentsMode) []volume.BlockRange {
+	var ranges []volume.BlockRange
+
+	for _, e := range extents {
+		var keep bool
+
+		switch mode {
+		case lapi.CbtExtentsModeZero:
+			// Only the ranges that were never written can be skipped.
+			keep = !e.Zero
+		default:
+			// A range discarded after a write is dirty and zero, and has changed too.
+			keep = e.Dirty
+		}
+
+		if !keep {
+			continue
+		}
+
+		if n := len(ranges); n > 0 && ranges[n-1].Offset+ranges[n-1].Length == e.Start {
+			ranges[n-1].Length += e.Length
+			continue
+		}
+
+		ranges = append(ranges, volume.BlockRange{Offset: e.Start, Length: e.Length})
+	}
+
+	return ranges
+}
