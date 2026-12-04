@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the size of the group's first volume, so they can be restored into a PVC of the
   original size.
 
+### Security
+
+- Secrets passed with CSI requests, such as the S3 access and secret key of a
+  backup remote, are no longer written to the logs.
+
 ## [1.13.3] - 2026-11-26
 
 ### Changed

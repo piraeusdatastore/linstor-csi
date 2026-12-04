@@ -854,6 +854,69 @@ func (_c *ResourceProvider_EnableDRBDProxy_Call) RunAndReturn(run func(ctx conte
 	return _c
 }
 
+// FinishCbtSession provides a mock function for the type ResourceProvider
+func (_mock *ResourceProvider) FinishCbtSession(ctx context.Context, resName string, snapName string) error {
+	ret := _mock.Called(ctx, resName, snapName)
+
+	if len(ret) == 0 {
+		panic("no return value specified for FinishCbtSession")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) error); ok {
+		r0 = returnFunc(ctx, resName, snapName)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// ResourceProvider_FinishCbtSession_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'FinishCbtSession'
+type ResourceProvider_FinishCbtSession_Call struct {
+	*mock.Call
+}
+
+// FinishCbtSession is a helper method to define mock.On call
+//   - ctx context.Context
+//   - resName string
+//   - snapName string
+func (_e *ResourceProvider_Expecter) FinishCbtSession(ctx any, resName any, snapName any) *ResourceProvider_FinishCbtSession_Call {
+	return &ResourceProvider_FinishCbtSession_Call{Call: _e.mock.On("FinishCbtSession", ctx, resName, snapName)}
+}
+
+func (_c *ResourceProvider_FinishCbtSession_Call) Run(run func(ctx context.Context, resName string, snapName string)) *ResourceProvider_FinishCbtSession_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *ResourceProvider_FinishCbtSession_Call) Return(err error) *ResourceProvider_FinishCbtSession_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *ResourceProvider_FinishCbtSession_Call) RunAndReturn(run func(ctx context.Context, resName string, snapName string) error) *ResourceProvider_FinishCbtSession_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // Get provides a mock function for the type ResourceProvider
 func (_mock *ResourceProvider) Get(ctx context.Context, resName string, nodeName string, opts ...*client.ListOpts) (client.Resource, error) {
 	var tmpRet mock.Arguments
@@ -1020,6 +1083,171 @@ func (_c *ResourceProvider_GetAll_Call) Return(resources []client.Resource, err 
 }
 
 func (_c *ResourceProvider_GetAll_Call) RunAndReturn(run func(ctx context.Context, resName string, opts ...*client.ListOpts) ([]client.Resource, error)) *ResourceProvider_GetAll_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GetCbtExtents provides a mock function for the type ResourceProvider
+func (_mock *ResourceProvider) GetCbtExtents(ctx context.Context, resName string, snapName string, volNr int, opts ...*client.CbtExtentsOpts) (client.CbtExtents, error) {
+	var tmpRet mock.Arguments
+	if len(opts) > 0 {
+		tmpRet = _mock.Called(ctx, resName, snapName, volNr, opts)
+	} else {
+		tmpRet = _mock.Called(ctx, resName, snapName, volNr)
+	}
+	ret := tmpRet
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetCbtExtents")
+	}
+
+	var r0 client.CbtExtents
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, int, ...*client.CbtExtentsOpts) (client.CbtExtents, error)); ok {
+		return returnFunc(ctx, resName, snapName, volNr, opts...)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, int, ...*client.CbtExtentsOpts) client.CbtExtents); ok {
+		r0 = returnFunc(ctx, resName, snapName, volNr, opts...)
+	} else {
+		r0 = ret.Get(0).(client.CbtExtents)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string, int, ...*client.CbtExtentsOpts) error); ok {
+		r1 = returnFunc(ctx, resName, snapName, volNr, opts...)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// ResourceProvider_GetCbtExtents_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetCbtExtents'
+type ResourceProvider_GetCbtExtents_Call struct {
+	*mock.Call
+}
+
+// GetCbtExtents is a helper method to define mock.On call
+//   - ctx context.Context
+//   - resName string
+//   - snapName string
+//   - volNr int
+//   - opts ...*client.CbtExtentsOpts
+func (_e *ResourceProvider_Expecter) GetCbtExtents(ctx any, resName any, snapName any, volNr any, opts ...any) *ResourceProvider_GetCbtExtents_Call {
+	return &ResourceProvider_GetCbtExtents_Call{Call: _e.mock.On("GetCbtExtents",
+		append([]any{ctx, resName, snapName, volNr}, opts...)...)}
+}
+
+func (_c *ResourceProvider_GetCbtExtents_Call) Run(run func(ctx context.Context, resName string, snapName string, volNr int, opts ...*client.CbtExtentsOpts)) *ResourceProvider_GetCbtExtents_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		var arg3 int
+		if args[3] != nil {
+			arg3 = args[3].(int)
+		}
+		var arg4 []*client.CbtExtentsOpts
+		var variadicArgs []*client.CbtExtentsOpts
+		if len(args) > 4 {
+			variadicArgs = args[4].([]*client.CbtExtentsOpts)
+		}
+		arg4 = variadicArgs
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+			arg4...,
+		)
+	})
+	return _c
+}
+
+func (_c *ResourceProvider_GetCbtExtents_Call) Return(cbtExtents client.CbtExtents, err error) *ResourceProvider_GetCbtExtents_Call {
+	_c.Call.Return(cbtExtents, err)
+	return _c
+}
+
+func (_c *ResourceProvider_GetCbtExtents_Call) RunAndReturn(run func(ctx context.Context, resName string, snapName string, volNr int, opts ...*client.CbtExtentsOpts) (client.CbtExtents, error)) *ResourceProvider_GetCbtExtents_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GetCbtSession provides a mock function for the type ResourceProvider
+func (_mock *ResourceProvider) GetCbtSession(ctx context.Context, resName string, snapName string) (client.CbtSession, error) {
+	ret := _mock.Called(ctx, resName, snapName)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetCbtSession")
+	}
+
+	var r0 client.CbtSession
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) (client.CbtSession, error)); ok {
+		return returnFunc(ctx, resName, snapName)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) client.CbtSession); ok {
+		r0 = returnFunc(ctx, resName, snapName)
+	} else {
+		r0 = ret.Get(0).(client.CbtSession)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string) error); ok {
+		r1 = returnFunc(ctx, resName, snapName)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// ResourceProvider_GetCbtSession_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetCbtSession'
+type ResourceProvider_GetCbtSession_Call struct {
+	*mock.Call
+}
+
+// GetCbtSession is a helper method to define mock.On call
+//   - ctx context.Context
+//   - resName string
+//   - snapName string
+func (_e *ResourceProvider_Expecter) GetCbtSession(ctx any, resName any, snapName any) *ResourceProvider_GetCbtSession_Call {
+	return &ResourceProvider_GetCbtSession_Call{Call: _e.mock.On("GetCbtSession", ctx, resName, snapName)}
+}
+
+func (_c *ResourceProvider_GetCbtSession_Call) Run(run func(ctx context.Context, resName string, snapName string)) *ResourceProvider_GetCbtSession_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *ResourceProvider_GetCbtSession_Call) Return(cbtSession client.CbtSession, err error) *ResourceProvider_GetCbtSession_Call {
+	_c.Call.Return(cbtSession, err)
+	return _c
+}
+
+func (_c *ResourceProvider_GetCbtSession_Call) RunAndReturn(run func(ctx context.Context, resName string, snapName string) (client.CbtSession, error)) *ResourceProvider_GetCbtSession_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -2652,6 +2880,84 @@ func (_c *ResourceProvider_RollbackSnapshot_Call) Return(err error) *ResourcePro
 }
 
 func (_c *ResourceProvider_RollbackSnapshot_Call) RunAndReturn(run func(ctx context.Context, resName string, snapName string) error) *ResourceProvider_RollbackSnapshot_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// StartCbtSession provides a mock function for the type ResourceProvider
+func (_mock *ResourceProvider) StartCbtSession(ctx context.Context, resName string, snapName string, nodeName string) (client.CbtSession, error) {
+	ret := _mock.Called(ctx, resName, snapName, nodeName)
+
+	if len(ret) == 0 {
+		panic("no return value specified for StartCbtSession")
+	}
+
+	var r0 client.CbtSession
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string) (client.CbtSession, error)); ok {
+		return returnFunc(ctx, resName, snapName, nodeName)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string) client.CbtSession); ok {
+		r0 = returnFunc(ctx, resName, snapName, nodeName)
+	} else {
+		r0 = ret.Get(0).(client.CbtSession)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string, string) error); ok {
+		r1 = returnFunc(ctx, resName, snapName, nodeName)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// ResourceProvider_StartCbtSession_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'StartCbtSession'
+type ResourceProvider_StartCbtSession_Call struct {
+	*mock.Call
+}
+
+// StartCbtSession is a helper method to define mock.On call
+//   - ctx context.Context
+//   - resName string
+//   - snapName string
+//   - nodeName string
+func (_e *ResourceProvider_Expecter) StartCbtSession(ctx any, resName any, snapName any, nodeName any) *ResourceProvider_StartCbtSession_Call {
+	return &ResourceProvider_StartCbtSession_Call{Call: _e.mock.On("StartCbtSession", ctx, resName, snapName, nodeName)}
+}
+
+func (_c *ResourceProvider_StartCbtSession_Call) Run(run func(ctx context.Context, resName string, snapName string, nodeName string)) *ResourceProvider_StartCbtSession_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		var arg3 string
+		if args[3] != nil {
+			arg3 = args[3].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+		)
+	})
+	return _c
+}
+
+func (_c *ResourceProvider_StartCbtSession_Call) Return(cbtSession client.CbtSession, err error) *ResourceProvider_StartCbtSession_Call {
+	_c.Call.Return(cbtSession, err)
+	return _c
+}
+
+func (_c *ResourceProvider_StartCbtSession_Call) RunAndReturn(run func(ctx context.Context, resName string, snapName string, nodeName string) (client.CbtSession, error)) *ResourceProvider_StartCbtSession_Call {
 	_c.Call.Return(run)
 	return _c
 }

@@ -4,9 +4,10 @@ go 1.26.0
 
 require (
 	github.com/BurntSushi/toml v1.6.0
-	github.com/LINBIT/golinstor v0.65.4
+	github.com/LINBIT/golinstor v0.66.0
 	github.com/container-storage-interface/spec v1.14.0
 	github.com/coreos/go-systemd/v22 v22.7.0
+	github.com/kubernetes-csi/csi-lib-utils v0.25.0
 	github.com/kubernetes-csi/external-snapshotter/client/v8 v8.7.0
 	github.com/kubernetes-csi/external-snapshotter/v8 v8.7.1
 	github.com/pborman/uuid v1.2.1
