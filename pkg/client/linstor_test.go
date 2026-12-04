@@ -1074,6 +1074,8 @@ func TestReconcileInheritedProperties(t *testing.T) {
 		auxWIOPS = "Aux/qos.linbit.com/wiops"
 		fsType   = "FileSystem/Type"
 		fsMkfs   = "FileSystem/MkfsParams"
+		// The CBT records of the source's snapshots.
+		cbtRecords = "Aux/csi-cbt"
 	)
 
 	testcases := []struct {
@@ -1087,8 +1089,9 @@ func TestReconcileInheritedProperties(t *testing.T) {
 			fsType:    "ext4",
 			requested: map[string]string{"DrbdOptions/auto-promote": "no"},
 			expectedModif: lapi.GenericPropsModify{
-				OverrideProps: map[string]string{"DrbdOptions/auto-promote": "no"},
-				DeleteProps:   []string{auxRBPS, auxWBPS, auxRIOPS, auxWIOPS},
+				DeleteNamespaces: []string{cbtRecords},
+				OverrideProps:    map[string]string{"DrbdOptions/auto-promote": "no"},
+				DeleteProps:      []string{auxRBPS, auxWBPS, auxRIOPS, auxWIOPS},
 			},
 		},
 		{
@@ -1096,8 +1099,9 @@ func TestReconcileInheritedProperties(t *testing.T) {
 			fsType:    "ext4",
 			requested: map[string]string{auxRBPS: "500"},
 			expectedModif: lapi.GenericPropsModify{
-				OverrideProps: map[string]string{auxRBPS: "500"},
-				DeleteProps:   []string{auxWBPS, auxRIOPS, auxWIOPS},
+				DeleteNamespaces: []string{cbtRecords},
+				OverrideProps:    map[string]string{auxRBPS: "500"},
+				DeleteProps:      []string{auxWBPS, auxRIOPS, auxWIOPS},
 			},
 		},
 		{
@@ -1105,7 +1109,8 @@ func TestReconcileInheritedProperties(t *testing.T) {
 			fsType:    "ext4",
 			requested: map[string]string{auxRBPS: "1", auxWBPS: "2", auxRIOPS: "3", auxWIOPS: "4"},
 			expectedModif: lapi.GenericPropsModify{
-				OverrideProps: map[string]string{auxRBPS: "1", auxWBPS: "2", auxRIOPS: "3", auxWIOPS: "4"},
+				DeleteNamespaces: []string{cbtRecords},
+				OverrideProps:    map[string]string{auxRBPS: "1", auxWBPS: "2", auxRIOPS: "3", auxWIOPS: "4"},
 			},
 		},
 		{
@@ -1113,16 +1118,18 @@ func TestReconcileInheritedProperties(t *testing.T) {
 			name:      "block volume also drops the file system props of the resource definition",
 			requested: map[string]string{auxRBPS: "1", auxWBPS: "2", auxRIOPS: "3", auxWIOPS: "4"},
 			expectedModif: lapi.GenericPropsModify{
-				OverrideProps: map[string]string{auxRBPS: "1", auxWBPS: "2", auxRIOPS: "3", auxWIOPS: "4"},
-				DeleteProps:   []string{fsType, fsMkfs},
+				DeleteNamespaces: []string{cbtRecords},
+				OverrideProps:    map[string]string{auxRBPS: "1", auxWBPS: "2", auxRIOPS: "3", auxWIOPS: "4"},
+				DeleteProps:      []string{fsType, fsMkfs},
 			},
 		},
 		{
 			name:      "block volume drops both limits and file system props",
 			requested: map[string]string{auxRBPS: "500"},
 			expectedModif: lapi.GenericPropsModify{
-				OverrideProps: map[string]string{auxRBPS: "500"},
-				DeleteProps:   []string{auxWBPS, auxRIOPS, auxWIOPS, fsType, fsMkfs},
+				DeleteNamespaces: []string{cbtRecords},
+				OverrideProps:    map[string]string{auxRBPS: "500"},
+				DeleteProps:      []string{auxWBPS, auxRIOPS, auxWIOPS, fsType, fsMkfs},
 			},
 		},
 	}
@@ -1412,4 +1419,150 @@ func TestLinstor_schedulableFirst(t *testing.T) {
 	waitCordoned(t, cl, "node-1", "node-3")
 
 	assert.Equal(t, []string{"node-4", "node-2", "node-3", "node-1"}, cl.schedulableFirst(t.Context(), []string{"node-3", "node-4", "node-1", "node-2"}))
+}
+
+func cbtBaseClient(t *testing.T) (*Linstor, *mocks.ResourceProvider, *mocks.ResourceDefinitionProvider) {
+	rm := mocks.NewResourceProvider(t)
+	rd := mocks.NewResourceDefinitionProvider(t)
+	cl := &Linstor{
+		client: &lc.HighLevelClient{Client: &lapi.Client{Resources: rm, ResourceDefinitions: rd}},
+		log:    logrus.WithField("test", t.Name()),
+	}
+
+	return cl, rm, rd
+}
+
+func TestRecordCbtBase(t *testing.T) {
+	t.Parallel()
+
+	snap := &lapi.Snapshot{Name: "snap-2", ResourceName: "res", SnapshotDefinitionProps: map[string]string{lapiconsts.NamespcCbt + "/" + lapiconsts.KeyCbtId: "ID2"}}
+
+	testcases := []struct {
+		name    string
+		rdProps map[string]string
+		want    map[string]string
+	}{
+		{
+			name: "first CBT snapshot",
+			want: map[string]string{linstor.PropertyCbtLast: "snap-2/ID2"},
+		},
+		{
+			name:    "after another CBT snapshot",
+			rdProps: map[string]string{linstor.PropertyCbtLast: "snap-1/ID1"},
+			want: map[string]string{
+				linstor.PropertyCbtLast:                  "snap-2/ID2",
+				linstor.PropertyCbtBasePrefix + "snap-2": "snap-1/ID1",
+			},
+		},
+		{
+			name:    "re-created after a failed attempt",
+			rdProps: map[string]string{linstor.PropertyCbtLast: "snap-2/ID1"},
+			want:    map[string]string{linstor.PropertyCbtLast: "snap-2/ID2"},
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cl, _, rd := cbtBaseClient(t)
+			rd.EXPECT().Get(mock.Anything, "res").Return(lapi.ResourceDefinition{Name: "res", Props: tc.rdProps}, nil).Once()
+			rd.EXPECT().Modify(mock.Anything, "res", lapi.GenericPropsModify{OverrideProps: tc.want}).Return(nil).Once()
+
+			require.NoError(t, cl.recordCbtBase(context.Background(), snap))
+		})
+	}
+
+	t.Run("snapshot without CBT id", func(t *testing.T) {
+		t.Parallel()
+
+		cl, _, _ := cbtBaseClient(t)
+
+		require.Error(t, cl.recordCbtBase(context.Background(), &lapi.Snapshot{Name: "snap-2", ResourceName: "res"}))
+	})
+}
+
+func TestCreateInClusterSnapshotsCbt(t *testing.T) {
+	t.Parallel()
+
+	created := []lapi.Snapshot{
+		{Name: "snap-2", ResourceName: "res", SnapshotDefinitionProps: map[string]string{lapiconsts.NamespcCbt + "/" + lapiconsts.KeyCbtId: "ID2"}},
+		{Name: "other", ResourceName: "res"},
+	}
+
+	t.Run("without CBT", func(t *testing.T) {
+		t.Parallel()
+
+		cl, rm, _ := cbtBaseClient(t)
+		rm.EXPECT().CreateSnapshots(mock.Anything, []lapi.Snapshot{{Name: "snap-2", ResourceName: "res"}}).Return(nil).Once()
+		rm.EXPECT().GetSnapshotView(mock.Anything).Return(created, nil).Once()
+
+		snaps, err := cl.createInClusterSnapshots(context.Background(), "snap-2", false, "res")
+		require.NoError(t, err)
+		assert.Equal(t, created[:1], snaps)
+	})
+
+	t.Run("with CBT", func(t *testing.T) {
+		t.Parallel()
+
+		cl, rm, rd := cbtBaseClient(t)
+		rm.EXPECT().CreateSnapshots(mock.Anything, []lapi.Snapshot{{Name: "snap-2", ResourceName: "res", Flags: []string{lapiconsts.FlagCbt}}}).Return(nil).Once()
+		rm.EXPECT().GetSnapshotView(mock.Anything).Return(created, nil).Once()
+		rd.EXPECT().Get(mock.Anything, "res").Return(lapi.ResourceDefinition{Name: "res"}, nil).Once()
+		rd.EXPECT().Modify(mock.Anything, "res", lapi.GenericPropsModify{OverrideProps: map[string]string{linstor.PropertyCbtLast: "snap-2/ID2"}}).Return(nil).Once()
+
+		snaps, err := cl.createInClusterSnapshots(context.Background(), "snap-2", true, "res")
+		require.NoError(t, err)
+		assert.Equal(t, created[:1], snaps)
+	})
+
+	t.Run("base not recorded", func(t *testing.T) {
+		t.Parallel()
+
+		cl, rm, rd := cbtBaseClient(t)
+		logger, hook := logtest.NewNullLogger()
+		cl.log = logger.WithField("test", t.Name())
+
+		rm.EXPECT().CreateSnapshots(mock.Anything, []lapi.Snapshot{{Name: "snap-2", ResourceName: "res", Flags: []string{lapiconsts.FlagCbt}}}).Return(nil).Once()
+		rm.EXPECT().GetSnapshotView(mock.Anything).Return(created, nil).Once()
+		rd.EXPECT().Get(mock.Anything, "res").Return(lapi.ResourceDefinition{}, errors.New("controller restarting")).Once()
+
+		_, err := cl.createInClusterSnapshots(context.Background(), "snap-2", true, "res")
+		require.NoError(t, err)
+		require.NotNil(t, hook.LastEntry())
+		assert.Equal(t, logrus.WarnLevel, hook.LastEntry().Level)
+	})
+}
+
+func TestSnapDeleteRemovesCbtBase(t *testing.T) {
+	t.Parallel()
+
+	snap := &volume.SnapshotId{Type: volume.SnapshotTypeInCluster, SourceName: "res", SnapshotName: "snap-2"}
+
+	testcases := []struct {
+		name    string
+		rdProps map[string]string
+		modify  bool
+	}{
+		{name: "snapshot without CBT base"},
+		{name: "snapshot with CBT base", rdProps: map[string]string{linstor.PropertyCbtBasePrefix + "snap-2": "snap-1/ID1"}, modify: true},
+		{name: "base of another snapshot", rdProps: map[string]string{linstor.PropertyCbtBasePrefix + "snap-3": "snap-2/ID2"}},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cl, rm, rd := cbtBaseClient(t)
+			rd.EXPECT().Get(mock.Anything, "res").Return(lapi.ResourceDefinition{Name: "res", ResourceGroupName: "DfltRscGrp", Props: tc.rdProps}, nil).Once()
+			rm.EXPECT().DeleteSnapshot(mock.Anything, "res", "snap-2", mock.Anything).Return(nil).Once()
+
+			if tc.modify {
+				// The resource definition is gone if this was its last snapshot.
+				rd.EXPECT().Modify(mock.Anything, "res", lapi.GenericPropsModify{DeleteProps: []string{linstor.PropertyCbtBasePrefix + "snap-2"}}).Return(lapi.NotFoundError).Once()
+			}
+
+			require.NoError(t, cl.SnapDelete(context.Background(), snap))
+		})
+	}
 }

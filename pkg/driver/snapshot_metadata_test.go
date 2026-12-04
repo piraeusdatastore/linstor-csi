@@ -19,6 +19,7 @@ import (
 
 	"github.com/piraeusdatastore/linstor-csi/pkg/client"
 	"github.com/piraeusdatastore/linstor-csi/pkg/client/mocks"
+	"github.com/piraeusdatastore/linstor-csi/pkg/linstor"
 	lc "github.com/piraeusdatastore/linstor-csi/pkg/linstor/highlevelclient"
 	"github.com/piraeusdatastore/linstor-csi/pkg/volume"
 )
@@ -353,4 +354,31 @@ func TestSnapshotMetadataError(t *testing.T) {
 			assert.Equal(t, tc.want, status.Code(snapshotMetadataError("GetMetadataAllocated", cbtSnapshotID, tc.err)))
 		})
 	}
+}
+
+func TestCreateSnapshotWithoutCbtSupport(t *testing.T) {
+	t.Parallel()
+
+	// LINSTOR rejects the snapshot before creating it, so a retry cannot help.
+	rm := mocks.NewResourceProvider(t)
+	kv := mocks.NewKeyValueStoreProvider(t)
+	remotes := mocks.NewRemoteProvider(t)
+
+	cl, err := client.NewLinstor(client.APIClient(&lc.HighLevelClient{Client: &lapi.Client{Resources: rm, KeyValueStore: kv, Remote: remotes}}))
+	require.NoError(t, err)
+
+	d, err := NewDriver(cl)
+	require.NoError(t, err)
+
+	rm.EXPECT().GetSnapshotView(mock.Anything).Return(nil, nil).Once()
+	kv.EXPECT().Get(mock.Anything, linstor.LinstorBackupKVName).Return(nil, lapi.NotFoundError).Once()
+	remotes.EXPECT().GetAll(mock.Anything).Return(lapi.RemoteList{}, nil).Once()
+	rm.EXPECT().CreateSnapshots(mock.Anything, mock.Anything).Return(lapi.ApiCallRcErr(lapiconsts.FailCbtNotSupported)).Once()
+
+	_, err = d.CreateVolumeGroupSnapshot(t.Context(), &csi.CreateVolumeGroupSnapshotRequest{
+		Name:            "snap",
+		SourceVolumeIds: []string{"res"},
+		Parameters:      map[string]string{linstor.SnapshotParameterNamespace + "/changed-block-tracking": "true"},
+	})
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
 }

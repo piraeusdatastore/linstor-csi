@@ -35,6 +35,7 @@ import (
 	"strings"
 
 	lc "github.com/LINBIT/golinstor"
+	lapi "github.com/LINBIT/golinstor/client"
 	"github.com/LINBIT/golinstor/devicelayerkind"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/kubernetes-csi/csi-lib-utils/protosanitizer"
@@ -1570,6 +1571,11 @@ func (d *Driver) CreateVolumeGroupSnapshot(ctx context.Context, req *csi.CreateV
 
 	if len(existingSnaps) == 0 {
 		existingSnaps, err = d.linstorClient.SnapCreate(ctx, id, params, sources...)
+		if errors.Is(err, lapi.ApiCallRcErr(lc.FailCbtNotSupported)) {
+			// Checked before LINSTOR creates the snapshot; a retry fails the same way.
+			return nil, status.Errorf(codes.FailedPrecondition, "failed to create snapshot: the volume does not support %s/changed-block-tracking: %v", linstor.SnapshotParameterNamespace, err)
+		}
+
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to create snapshot: %v", err)
 		}
