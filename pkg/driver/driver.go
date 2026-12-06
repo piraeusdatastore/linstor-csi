@@ -1564,6 +1564,7 @@ func (d *Driver) CreateVolumeGroupSnapshot(ctx context.Context, req *csi.CreateV
 		}
 
 		// Now safe to retry creation of the snapshot
+		existingSnaps = nil
 	}
 
 	if len(existingSnaps) == 0 {
