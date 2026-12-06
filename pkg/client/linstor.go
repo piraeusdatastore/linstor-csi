@@ -3196,10 +3196,28 @@ func nil404(e error) error {
 	return e
 }
 
-// GetVolumeStats determines filesystem usage.
+// GetVolumeStats determines filesystem usage, or the size of the device for raw block volumes.
 func (s *Linstor) GetVolumeStats(path string) (volume.VolumeStats, error) {
+	var stat unix.Stat_t
+
+	err := unix.Stat(path, &stat)
+	if err != nil {
+		return volume.VolumeStats{}, err
+	}
+
+	// A block volume is the device node itself, statfs would report the file system holding the node (devtmpfs).
+	if stat.Mode&unix.S_IFMT == unix.S_IFBLK {
+		size, err := blockDeviceSize(path)
+		if err != nil {
+			return volume.VolumeStats{}, err
+		}
+
+		return volume.VolumeStats{TotalBytes: size, Block: true}, nil
+	}
+
 	var statfs unix.Statfs_t
-	err := unix.Statfs(path, &statfs)
+
+	err = unix.Statfs(path, &statfs)
 	if err != nil {
 		return volume.VolumeStats{}, err
 	}
@@ -3212,6 +3230,22 @@ func (s *Linstor) GetVolumeStats(path string) (volume.VolumeStats, error) {
 		TotalInodes:     int64(statfs.Files),
 		UsedInodes:      int64(statfs.Files) - int64(statfs.Ffree),
 	}, nil
+}
+
+// blockDeviceSize returns the size of the block device at path in bytes.
+func blockDeviceSize(path string) (int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, fmt.Errorf("failed to open block device: %w", err)
+	}
+	defer f.Close()
+
+	size, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		return 0, fmt.Errorf("failed to get size of block device: %w", err)
+	}
+
+	return size, nil
 }
 
 func (s *Linstor) NodeExpand(target string) error {

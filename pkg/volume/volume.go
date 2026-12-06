@@ -200,6 +200,8 @@ type VolumeStats struct {
 	AvailableInodes int64
 	TotalInodes     int64
 	UsedInodes      int64
+	// Block is set for raw block volumes. Only TotalBytes is known for them.
+	Block bool
 }
 
 // HealthStatus classifies how a volume's health is impaired.
