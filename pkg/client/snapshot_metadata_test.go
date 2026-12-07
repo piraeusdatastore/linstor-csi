@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/piraeusdatastore/linstor-csi/pkg/client/mocks"
+	"github.com/piraeusdatastore/linstor-csi/pkg/linstor"
 	lc "github.com/piraeusdatastore/linstor-csi/pkg/linstor/highlevelclient"
 	"github.com/piraeusdatastore/linstor-csi/pkg/volume"
 )
@@ -788,5 +789,112 @@ func TestSnapRangesDirty(t *testing.T) {
 		var got []sentRanges
 		require.NoError(t, cl.snapRanges(context.Background(), snap, dirty, "A53B547A6589E9D2", 1048576, collectRanges(t, &got)))
 		assert.Empty(t, got)
+	})
+}
+
+// withCbtBase gives cl the resource definition "res" with record as the CBT base
+// of "snap", or no record if it is empty.
+func withCbtBase(t *testing.T, cl *Linstor, record string) {
+	var props map[string]string
+	if record != "" {
+		props = map[string]string{linstor.PropertyCbtBasePrefix + "snap": record}
+	}
+
+	rd := mocks.NewResourceDefinitionProvider(t)
+	rd.EXPECT().Get(mock.Anything, "res").Return(lapi.ResourceDefinition{Name: "res", Props: props}, nil).Once()
+	cl.client.ResourceDefinitions = rd
+}
+
+func TestSnapDelta(t *testing.T) {
+	t.Parallel()
+
+	base := &volume.SnapshotId{Type: volume.SnapshotTypeInCluster, SourceName: "res", SnapshotName: "base"}
+	target := &volume.SnapshotId{Type: volume.SnapshotTypeInCluster, SourceName: "res", SnapshotName: "snap"}
+	dirty := lapi.CbtExtentsModeDirty
+
+	const size = 1048576
+
+	t.Run("changed ranges since the base", func(t *testing.T) {
+		t.Parallel()
+
+		// The base is not looked up: it may already be deleted.
+		cl, m := cbtSnapshotClient(t)
+		withCbtBase(t, cl, "base/A53B547A6589E9D2")
+		m.EXPECT().StartCbtSession(mock.Anything, "res", "snap", "n1").Return(lapi.CbtSession{}, nil).Once()
+		m.EXPECT().GetCbtExtents(mock.Anything, "res", "snap", 0, extentsOpts(0, dirty)).Return(lapi.CbtExtents{
+			BaseCbtId: "A53B547A6589E9D2", VolumeSize: size,
+			Extents: []lapi.CbtExtent{{Start: 0, Length: 4096}, {Start: 4096, Length: 8192, Dirty: true}, {Start: 12288, Length: size - 12288}},
+		}, nil).Once()
+		m.EXPECT().FinishCbtSession(mock.Anything, "res", "snap").Return(nil).Once()
+
+		var got []sentRanges
+		require.NoError(t, cl.SnapDelta(context.Background(), base, target, 0, collectRanges(t, &got)))
+		assert.Equal(t, []sentRanges{{size, []volume.BlockRange{{Offset: 4096, Length: 8192}}}}, got)
+	})
+
+	t.Run("target gone", func(t *testing.T) {
+		t.Parallel()
+
+		// Its record was removed with it.
+		cl, rm, _ := cbtTestClient(t)
+		withCbtBase(t, cl, "")
+		rm.EXPECT().GetSnapshot(mock.Anything, "res", "snap").Return(lapi.Snapshot{}, lapi.NotFoundError).Once()
+
+		require.ErrorIs(t, cl.SnapDelta(context.Background(), base, target, 0, collectRanges(t, new([]sentRanges))), lapi.NotFoundError)
+	})
+
+	for _, tc := range []struct {
+		name   string
+		record string
+		reason string
+	}{
+		{"no base recorded", "", "no CBT base is recorded"},
+		{"another base recorded", "older/A53B547A6589E9D2", `its CBT base is "older"`},
+		{"malformed record", "base", "malformed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// No session: the delta cannot be served anyway.
+			cl, rm, _ := cbtTestClient(t)
+			withCbtBase(t, cl, tc.record)
+
+			if tc.record == "" {
+				rm.EXPECT().GetSnapshot(mock.Anything, "res", "snap").Return(lapi.Snapshot{Name: "snap"}, nil).Once()
+			}
+
+			var unavailable *CbtUnavailableError
+
+			require.ErrorAs(t, cl.SnapDelta(context.Background(), base, target, 0, collectRanges(t, new([]sentRanges))), &unavailable)
+			assert.Contains(t, unavailable.Reason, tc.reason)
+		})
+	}
+
+	t.Run("resource definition gone", func(t *testing.T) {
+		t.Parallel()
+
+		cl, _, _ := cbtTestClient(t)
+		rd := mocks.NewResourceDefinitionProvider(t)
+		rd.EXPECT().Get(mock.Anything, "res").Return(lapi.ResourceDefinition{}, lapi.NotFoundError).Once()
+
+		cl.client.ResourceDefinitions = rd
+
+		require.ErrorIs(t, cl.SnapDelta(context.Background(), base, target, 0, collectRanges(t, new([]sentRanges))), lapi.NotFoundError)
+	})
+
+	t.Run("backups", func(t *testing.T) {
+		t.Parallel()
+
+		s3 := func(name string) *volume.SnapshotId {
+			return &volume.SnapshotId{Type: volume.SnapshotTypeS3, Remote: "bucket", SourceName: "res", SnapshotName: name}
+		}
+
+		// No call to LINSTOR.
+		cl, _, _ := cbtTestClient(t)
+
+		var unavailable *CbtUnavailableError
+
+		require.ErrorAs(t, cl.SnapDelta(context.Background(), s3("base"), target, 0, collectRanges(t, new([]sentRanges))), &unavailable)
+		require.ErrorAs(t, cl.SnapDelta(context.Background(), base, s3("snap"), 0, collectRanges(t, new([]sentRanges))), &unavailable)
 	})
 }

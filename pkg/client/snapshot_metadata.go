@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"strings"
 	"time"
 
 	lapiconsts "github.com/LINBIT/golinstor"
 	lapi "github.com/LINBIT/golinstor/client"
 
+	"github.com/piraeusdatastore/linstor-csi/pkg/linstor"
 	"github.com/piraeusdatastore/linstor-csi/pkg/linstor/util"
 	"github.com/piraeusdatastore/linstor-csi/pkg/volume"
 )
@@ -29,6 +31,54 @@ const (
 // data, from startOffset on, one LINSTOR page at a time.
 func (s *Linstor) SnapAllocated(ctx context.Context, snap *volume.SnapshotId, startOffset int64, send func(volumeSize int64, ranges []volume.BlockRange) error) error {
 	return s.snapRanges(ctx, snap, lapi.CbtExtentsModeZero, "", startOffset, send)
+}
+
+// SnapDelta calls send with the ranges of the CBT snapshot target that changed
+// since base, from startOffset on, one LINSTOR page at a time. base must be the
+// CBT snapshot taken right before target; it may already be deleted.
+func (s *Linstor) SnapDelta(ctx context.Context, base, target *volume.SnapshotId, startOffset int64, send func(volumeSize int64, ranges []volume.BlockRange) error) error {
+	for _, snap := range []*volume.SnapshotId{base, target} {
+		if snap.Type != volume.SnapshotTypeInCluster {
+			return &CbtUnavailableError{Snapshot: snap.String(), Reason: "only in-cluster snapshots track changed blocks"}
+		}
+	}
+
+	baseCbtID, err := s.cbtBase(ctx, base, target)
+	if err != nil {
+		return err
+	}
+
+	return s.snapRanges(ctx, target, lapi.CbtExtentsModeDirty, baseCbtID, startOffset, send)
+}
+
+// cbtBase returns the CBT id of base if it is the recorded CBT base of target,
+// see linstor.PropertyCbtBasePrefix.
+func (s *Linstor) cbtBase(ctx context.Context, base, target *volume.SnapshotId) (string, error) {
+	rd, err := s.client.ResourceDefinitions.Get(ctx, target.SourceName)
+	if err != nil {
+		return "", fmt.Errorf("failed to get resource definition of snapshot %s: %w", target, err)
+	}
+
+	record := rd.Props[linstor.PropertyCbtBasePrefix+target.SnapshotName]
+	if record == "" {
+		// The record goes away with its snapshot.
+		if _, err := s.client.Resources.GetSnapshot(ctx, target.SourceName, target.SnapshotName); err != nil {
+			return "", fmt.Errorf("failed to get snapshot %s: %w", target, err)
+		}
+
+		return "", &CbtUnavailableError{Snapshot: target.String(), Reason: "no CBT base is recorded for it"}
+	}
+
+	name, cbtID, ok := strings.Cut(record, "/")
+	if !ok || cbtID == "" {
+		return "", &CbtUnavailableError{Snapshot: target.String(), Reason: fmt.Sprintf("its CBT base record %q is malformed", record)}
+	}
+
+	if name != base.SnapshotName {
+		return "", &CbtUnavailableError{Snapshot: target.String(), Reason: fmt.Sprintf("its CBT base is %q, not %q", name, base.SnapshotName)}
+	}
+
+	return cbtID, nil
 }
 
 // snapRanges opens a CBT session on the snapshot and calls send with the ranges

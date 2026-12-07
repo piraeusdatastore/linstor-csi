@@ -356,6 +356,23 @@ func TestSnapshotMetadataError(t *testing.T) {
 	}
 }
 
+func TestPluginCapabilitiesIncludeSnapshotMetadata(t *testing.T) {
+	t.Parallel()
+
+	// The sidecar exits at startup without this capability.
+	d, _, _ := snapshotMetadataDriver(t)
+
+	resp, err := d.GetPluginCapabilities(t.Context(), &csi.GetPluginCapabilitiesRequest{})
+	require.NoError(t, err)
+
+	var types []csi.PluginCapability_Service_Type
+	for _, c := range resp.GetCapabilities() {
+		types = append(types, c.GetService().GetType())
+	}
+
+	assert.Contains(t, types, csi.PluginCapability_Service_SNAPSHOT_METADATA_SERVICE)
+}
+
 func TestCreateSnapshotWithoutCbtSupport(t *testing.T) {
 	t.Parallel()
 
@@ -381,4 +398,109 @@ func TestCreateSnapshotWithoutCbtSupport(t *testing.T) {
 		Parameters:      map[string]string{linstor.SnapshotParameterNamespace + "/changed-block-tracking": "true"},
 	})
 	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+}
+
+// deltaStream records the responses of a GetMetadataDelta call.
+type deltaStream struct {
+	grpc.ServerStream
+	ctx  context.Context
+	sent []*csi.GetMetadataDeltaResponse
+}
+
+func (s *deltaStream) Context() context.Context {
+	return s.ctx
+}
+
+func (s *deltaStream) Send(resp *csi.GetMetadataDeltaResponse) error {
+	s.sent = append(s.sent, resp)
+
+	return nil
+}
+
+func TestGetMetadataDeltaRejectsInvalidRequests(t *testing.T) {
+	t.Parallel()
+
+	snapshotID := func(source, name string) string {
+		return (&volume.SnapshotId{Type: volume.SnapshotTypeInCluster, SourceName: source, SnapshotName: name}).String()
+	}
+
+	testcases := []struct {
+		name string
+		req  *csi.GetMetadataDeltaRequest
+		want codes.Code
+	}{
+		{name: "no base", req: &csi.GetMetadataDeltaRequest{TargetSnapshotId: cbtSnapshotID}, want: codes.InvalidArgument},
+		{name: "no target", req: &csi.GetMetadataDeltaRequest{BaseSnapshotId: snapshotID("res", "base")}, want: codes.InvalidArgument},
+		{name: "negative max_results", req: &csi.GetMetadataDeltaRequest{BaseSnapshotId: snapshotID("res", "base"), TargetSnapshotId: cbtSnapshotID, MaxResults: -1}, want: codes.InvalidArgument},
+		{name: "base of another volume", req: &csi.GetMetadataDeltaRequest{BaseSnapshotId: snapshotID("other", "base"), TargetSnapshotId: cbtSnapshotID}, want: codes.InvalidArgument},
+		{name: "base of another volume number", req: &csi.GetMetadataDeltaRequest{BaseSnapshotId: (&volume.SnapshotId{Type: volume.SnapshotTypeInCluster, SourceName: "res", VolumeNumber: 1, SnapshotName: "base"}).String(), TargetSnapshotId: cbtSnapshotID}, want: codes.InvalidArgument},
+		{name: "base is the target", req: &csi.GetMetadataDeltaRequest{BaseSnapshotId: cbtSnapshotID, TargetSnapshotId: cbtSnapshotID}, want: codes.InvalidArgument},
+		{name: "invalid base", req: &csi.GetMetadataDeltaRequest{BaseSnapshotId: "nosuchtype:///res/base", TargetSnapshotId: cbtSnapshotID}, want: codes.NotFound},
+		{name: "invalid target", req: &csi.GetMetadataDeltaRequest{BaseSnapshotId: snapshotID("res", "base"), TargetSnapshotId: "nosuchtype:///res/snap"}, want: codes.NotFound},
+		{name: "legacy base", req: &csi.GetMetadataDeltaRequest{BaseSnapshotId: "snapshot-1234", TargetSnapshotId: cbtSnapshotID}, want: codes.FailedPrecondition},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// No call to LINSTOR.
+			d, _, _ := snapshotMetadataDriver(t)
+			stream := &deltaStream{ctx: t.Context()}
+
+			assert.Equal(t, tc.want, status.Code(d.GetMetadataDelta(tc.req, stream)))
+			assert.Empty(t, stream.sent)
+		})
+	}
+}
+
+func TestGetMetadataDelta(t *testing.T) {
+	t.Parallel()
+
+	const size = int64(1 << 20)
+
+	rm := mocks.NewResourceProvider(t)
+	nm := mocks.NewNodeProvider(t)
+	rd := mocks.NewResourceDefinitionProvider(t)
+
+	cl, err := client.NewLinstor(client.APIClient(&lc.HighLevelClient{Client: &lapi.Client{Resources: rm, Nodes: nm, ResourceDefinitions: rd}}))
+	require.NoError(t, err)
+
+	d, err := NewDriver(cl)
+	require.NoError(t, err)
+
+	rd.EXPECT().Get(mock.Anything, "res").Return(lapi.ResourceDefinition{
+		Name: "res", Props: map[string]string{linstor.PropertyCbtBasePrefix + "snap": "base/A53B547A6589E9D2"},
+	}, nil).Once()
+	rm.EXPECT().GetSnapshot(mock.Anything, "res", "snap").Return(lapi.Snapshot{
+		Nodes: []string{"n1"}, Flags: []string{lapiconsts.FlagSuccessful, lapiconsts.FlagCbt},
+		VolumeDefinitions: []lapi.SnapshotVolumeDefinition{{VolumeNumber: 0}},
+	}, nil).Once()
+	rm.EXPECT().GetAll(mock.Anything, "res").Return([]lapi.Resource{{Name: "res", NodeName: "n1"}}, nil).Once()
+	nm.EXPECT().Get(mock.Anything, "n1").Return(lapi.Node{Name: "n1", ConnectionStatus: "ONLINE"}, nil).Once()
+	rm.EXPECT().StartCbtSession(mock.Anything, "res", "snap", "n1").Return(lapi.CbtSession{}, nil).Once()
+	rm.EXPECT().GetCbtExtents(mock.Anything, "res", "snap", 0, mock.MatchedBy(func(opts []*lapi.CbtExtentsOpts) bool {
+		return len(opts) == 1 && opts[0].Mode == lapi.CbtExtentsModeDirty && opts[0].StartOffset == 4096
+	})).Return(lapi.CbtExtents{
+		BaseCbtId: "A53B547A6589E9D2", VolumeSize: size,
+		Extents: []lapi.CbtExtent{{Start: 4096, Length: 4096, Dirty: true}, {Start: 8192, Length: 8192}, {Start: 16384, Length: size - 16384, Dirty: true}},
+	}, nil).Once()
+	rm.EXPECT().FinishCbtSession(mock.Anything, "res", "snap").Return(nil).Once()
+
+	baseID := (&volume.SnapshotId{Type: volume.SnapshotTypeInCluster, SourceName: "res", SnapshotName: "base"}).String()
+	stream := &deltaStream{ctx: t.Context()}
+
+	require.NoError(t, d.GetMetadataDelta(&csi.GetMetadataDeltaRequest{
+		BaseSnapshotId: baseID, TargetSnapshotId: cbtSnapshotID, StartingOffset: 4096, MaxResults: 1,
+	}, stream))
+
+	require.Len(t, stream.sent, 2)
+
+	for _, resp := range stream.sent {
+		assert.Equal(t, csi.BlockMetadataType_VARIABLE_LENGTH, resp.GetBlockMetadataType())
+		assert.Equal(t, size, resp.GetVolumeCapacityBytes())
+	}
+
+	assert.Equal(t, []*csi.BlockMetadata{{ByteOffset: 4096, SizeBytes: 4096}}, stream.sent[0].GetBlockMetadata())
+	assert.Equal(t, []*csi.BlockMetadata{{ByteOffset: 16384, SizeBytes: size - 16384}}, stream.sent[1].GetBlockMetadata())
 }

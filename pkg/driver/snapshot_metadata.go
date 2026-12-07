@@ -53,6 +53,60 @@ func (d *Driver) GetMetadataAllocated(req *csi.GetMetadataAllocatedRequest, stre
 	return nil
 }
 
+// GetMetadataDelta https://github.com/container-storage-interface/spec/blob/v1.14.0/spec.md#getmetadatadelta-rpc
+func (d *Driver) GetMetadataDelta(req *csi.GetMetadataDeltaRequest, stream csi.SnapshotMetadata_GetMetadataDeltaServer) error {
+	if req.GetBaseSnapshotId() == "" {
+		return missingAttr("GetMetadataDelta", req.GetTargetSnapshotId(), "BaseSnapshotId")
+	}
+
+	if req.GetTargetSnapshotId() == "" {
+		return missingAttr("GetMetadataDelta", "", "TargetSnapshotId")
+	}
+
+	if req.GetMaxResults() < 0 {
+		return status.Errorf(codes.InvalidArgument, "GetMetadataDelta failed for %s: max_results %d is negative", req.GetTargetSnapshotId(), req.GetMaxResults())
+	}
+
+	base, err := volume.ParseSnapshotId(req.GetBaseSnapshotId())
+	if err != nil {
+		return status.Errorf(codes.NotFound, "GetMetadataDelta failed for %s: base %s: %v", req.GetTargetSnapshotId(), req.GetBaseSnapshotId(), err)
+	}
+
+	target, err := volume.ParseSnapshotId(req.GetTargetSnapshotId())
+	if err != nil {
+		return status.Errorf(codes.NotFound, "GetMetadataDelta failed for %s: %v", req.GetTargetSnapshotId(), err)
+	}
+
+	// The sidecar passes the base on without checking it. A CBT id belongs to a
+	// snapshot of the whole resource, so the volume number is checked too. Other
+	// snapshot types track no changes, which SnapDelta reports.
+	inCluster := base.Type == volume.SnapshotTypeInCluster && target.Type == volume.SnapshotTypeInCluster
+	if inCluster && (base.Source() != target.Source() || base.SnapshotName == target.SnapshotName) {
+		return status.Errorf(codes.InvalidArgument, "GetMetadataDelta failed for %s: base %s must be another snapshot of the same volume", req.GetTargetSnapshotId(), req.GetBaseSnapshotId())
+	}
+
+	err = d.linstorClient.SnapDelta(stream.Context(), base, target, req.GetStartingOffset(), func(volumeSize int64, ranges []volume.BlockRange) error {
+		for _, metadata := range csiBlockMetadata(ranges, req.GetMaxResults()) {
+			if err := stream.Send(&csi.GetMetadataDeltaResponse{
+				BlockMetadataType:   csi.BlockMetadataType_VARIABLE_LENGTH,
+				VolumeCapacityBytes: volumeSize,
+				BlockMetadata:       metadata,
+			}); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		d.log.WithError(err).WithField("snapshot", req.GetTargetSnapshotId()).WithField("base", req.GetBaseSnapshotId()).Error("GetMetadataDelta failed")
+
+		return snapshotMetadataError("GetMetadataDelta", req.GetTargetSnapshotId(), err)
+	}
+
+	return nil
+}
+
 // snapshotMetadataError maps an error of a SnapshotMetadata call to its gRPC
 // status. An error that already is a status, such as a failed Send, is kept.
 func snapshotMetadataError(method, snapshotID string, err error) error {
@@ -73,7 +127,7 @@ func snapshotMetadataError(method, snapshotID string, err error) error {
 	case errors.As(err, &outOfRange):
 		code = codes.OutOfRange
 	case errors.As(err, &unavailable):
-		// No CBT data: the client has to read the whole volume.
+		// No CBT data: the client has to make a full backup.
 		code = codes.FailedPrecondition
 	case errors.As(err, &busy):
 		code = codes.Aborted
