@@ -1,0 +1,356 @@
+package driver
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"testing"
+
+	lapiconsts "github.com/LINBIT/golinstor"
+	lapi "github.com/LINBIT/golinstor/client"
+	"github.com/container-storage-interface/spec/lib/go/csi"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/piraeusdatastore/linstor-csi/pkg/client"
+	"github.com/piraeusdatastore/linstor-csi/pkg/client/mocks"
+	lc "github.com/piraeusdatastore/linstor-csi/pkg/linstor/highlevelclient"
+	"github.com/piraeusdatastore/linstor-csi/pkg/volume"
+)
+
+func TestCsiBlockMetadata(t *testing.T) {
+	t.Parallel()
+
+	ranges := []volume.BlockRange{
+		{Offset: 0, Length: 4096},
+		{Offset: 65536, Length: 69632},
+		{Offset: 1048576, Length: 65536},
+	}
+	bm := func(offset, size int64) *csi.BlockMetadata {
+		return &csi.BlockMetadata{ByteOffset: offset, SizeBytes: size}
+	}
+	all := [][]*csi.BlockMetadata{{bm(0, 4096), bm(65536, 69632), bm(1048576, 65536)}}
+
+	testcases := []struct {
+		name       string
+		ranges     []volume.BlockRange
+		maxResults int32
+		want       [][]*csi.BlockMetadata
+	}{
+		{
+			name:   "no limit",
+			ranges: ranges,
+			want:   all,
+		},
+		{
+			name:       "one per response",
+			ranges:     ranges,
+			maxResults: 1,
+			want:       [][]*csi.BlockMetadata{{bm(0, 4096)}, {bm(65536, 69632)}, {bm(1048576, 65536)}},
+		},
+		{
+			name:       "the last response is shorter",
+			ranges:     ranges,
+			maxResults: 2,
+			want:       [][]*csi.BlockMetadata{{bm(0, 4096), bm(65536, 69632)}, {bm(1048576, 65536)}},
+		},
+		{
+			name:       "limit equal to the number of ranges",
+			ranges:     ranges,
+			maxResults: 3,
+			want:       all,
+		},
+		{
+			name:       "limit far above the number of ranges",
+			ranges:     ranges,
+			maxResults: math.MaxInt32,
+			want:       all,
+		},
+		{
+			name:       "negative limit, rejected by the RPC before",
+			ranges:     ranges,
+			maxResults: -1,
+			want:       all,
+		},
+		{
+			name:       "one range",
+			ranges:     ranges[:1],
+			maxResults: 1,
+			want:       [][]*csi.BlockMetadata{{bm(0, 4096)}},
+		},
+		{
+			name:       "no ranges, no responses",
+			maxResults: 2,
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, csiBlockMetadata(tc.ranges, tc.maxResults))
+		})
+	}
+}
+
+// allocatedStream records the responses of a GetMetadataAllocated call.
+type allocatedStream struct {
+	grpc.ServerStream
+	ctx     context.Context
+	sendErr error
+	sent    []*csi.GetMetadataAllocatedResponse
+}
+
+func (s *allocatedStream) Context() context.Context {
+	return s.ctx
+}
+
+func (s *allocatedStream) Send(resp *csi.GetMetadataAllocatedResponse) error {
+	s.sent = append(s.sent, resp)
+
+	return s.sendErr
+}
+
+// snapshotMetadataDriver returns a driver backed by LINSTOR mocks that expect
+// no calls unless the test adds them.
+func snapshotMetadataDriver(t *testing.T) (*Driver, *mocks.ResourceProvider, *mocks.NodeProvider) {
+	t.Helper()
+
+	rm := mocks.NewResourceProvider(t)
+	nm := mocks.NewNodeProvider(t)
+
+	cl, err := client.NewLinstor(client.APIClient(&lc.HighLevelClient{Client: &lapi.Client{Resources: rm, Nodes: nm}}))
+	require.NoError(t, err)
+
+	d, err := NewDriver(cl)
+	require.NoError(t, err)
+
+	return d, rm, nm
+}
+
+var cbtSnapshotID = (&volume.SnapshotId{Type: volume.SnapshotTypeInCluster, SourceName: "res", SnapshotName: "snap"}).String()
+
+func TestGetMetadataAllocatedRejectsInvalidRequests(t *testing.T) {
+	t.Parallel()
+
+	testcases := []struct {
+		name string
+		req  *csi.GetMetadataAllocatedRequest
+	}{
+		{name: "no snapshot id", req: &csi.GetMetadataAllocatedRequest{}},
+		{name: "negative max_results", req: &csi.GetMetadataAllocatedRequest{SnapshotId: cbtSnapshotID, MaxResults: -1}},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// No call to LINSTOR.
+			d, _, _ := snapshotMetadataDriver(t)
+			stream := &allocatedStream{ctx: t.Context()}
+
+			assert.Equal(t, codes.InvalidArgument, status.Code(d.GetMetadataAllocated(tc.req, stream)))
+			assert.Empty(t, stream.sent)
+		})
+	}
+}
+
+func TestGetMetadataAllocatedInvalidSnapshotID(t *testing.T) {
+	t.Parallel()
+
+	// The spec answers an invalid snapshot_id with NOT_FOUND.
+	d, _, _ := snapshotMetadataDriver(t)
+
+	err := d.GetMetadataAllocated(&csi.GetMetadataAllocatedRequest{SnapshotId: "nosuchtype:///res/snap"}, &allocatedStream{ctx: t.Context()})
+	assert.Equal(t, codes.NotFound, status.Code(err))
+}
+
+func TestGetMetadataAllocated(t *testing.T) {
+	t.Parallel()
+
+	const size = int64(1 << 20)
+
+	// expectSession lets LINSTOR serve one page in which three ranges hold
+	// data, separated by ranges that were never written.
+	expectSession := func(rm *mocks.ResourceProvider, nm *mocks.NodeProvider) {
+		rm.EXPECT().GetSnapshot(mock.Anything, "res", "snap").Return(lapi.Snapshot{
+			Nodes: []string{"n1"}, Flags: []string{lapiconsts.FlagSuccessful, lapiconsts.FlagCbt},
+			VolumeDefinitions: []lapi.SnapshotVolumeDefinition{{VolumeNumber: 0}},
+		}, nil).Once()
+		rm.EXPECT().GetAll(mock.Anything, "res").Return([]lapi.Resource{{Name: "res", NodeName: "n1"}}, nil).Once()
+		nm.EXPECT().Get(mock.Anything, "n1").Return(lapi.Node{Name: "n1", ConnectionStatus: "ONLINE"}, nil).Once()
+		rm.EXPECT().StartCbtSession(mock.Anything, "res", "snap", "n1").Return(lapi.CbtSession{}, nil).Once()
+		rm.EXPECT().GetCbtExtents(mock.Anything, "res", "snap", 0, mock.Anything).Return(lapi.CbtExtents{
+			VolumeSize: size,
+			Extents: []lapi.CbtExtent{
+				{Start: 0, Length: 4096},
+				{Start: 4096, Length: 61440, Zero: true},
+				{Start: 65536, Length: 65536},
+				{Start: 131072, Length: 393216, Zero: true},
+				{Start: 524288, Length: 4096},
+				{Start: 528384, Length: size - 528384, Zero: true},
+			},
+		}, nil).Once()
+		rm.EXPECT().FinishCbtSession(mock.Anything, "res", "snap").Return(nil).Once()
+	}
+
+	t.Run("max_results splits the ranges", func(t *testing.T) {
+		t.Parallel()
+
+		d, rm, nm := snapshotMetadataDriver(t)
+		expectSession(rm, nm)
+
+		stream := &allocatedStream{ctx: t.Context()}
+		require.NoError(t, d.GetMetadataAllocated(&csi.GetMetadataAllocatedRequest{SnapshotId: cbtSnapshotID, MaxResults: 2}, stream))
+
+		require.Len(t, stream.sent, 2)
+
+		for _, resp := range stream.sent {
+			assert.Equal(t, csi.BlockMetadataType_VARIABLE_LENGTH, resp.GetBlockMetadataType())
+			assert.Equal(t, size, resp.GetVolumeCapacityBytes())
+		}
+
+		assert.Equal(t, []*csi.BlockMetadata{{ByteOffset: 0, SizeBytes: 4096}, {ByteOffset: 65536, SizeBytes: 65536}}, stream.sent[0].GetBlockMetadata())
+		assert.Equal(t, []*csi.BlockMetadata{{ByteOffset: 524288, SizeBytes: 4096}}, stream.sent[1].GetBlockMetadata())
+	})
+
+	t.Run("nothing allocated", func(t *testing.T) {
+		t.Parallel()
+
+		// A volume that was never written ends the stream without a message.
+		d, rm, nm := snapshotMetadataDriver(t)
+		rm.EXPECT().GetSnapshot(mock.Anything, "res", "snap").Return(lapi.Snapshot{
+			Nodes: []string{"n1"}, Flags: []string{lapiconsts.FlagSuccessful, lapiconsts.FlagCbt},
+			VolumeDefinitions: []lapi.SnapshotVolumeDefinition{{VolumeNumber: 0}},
+		}, nil).Once()
+		rm.EXPECT().GetAll(mock.Anything, "res").Return([]lapi.Resource{{Name: "res", NodeName: "n1"}}, nil).Once()
+		nm.EXPECT().Get(mock.Anything, "n1").Return(lapi.Node{Name: "n1", ConnectionStatus: "ONLINE"}, nil).Once()
+		rm.EXPECT().StartCbtSession(mock.Anything, "res", "snap", "n1").Return(lapi.CbtSession{}, nil).Once()
+		rm.EXPECT().GetCbtExtents(mock.Anything, "res", "snap", 0, mock.Anything).Return(lapi.CbtExtents{
+			VolumeSize: size, Extents: []lapi.CbtExtent{{Start: 0, Length: size, Zero: true}},
+		}, nil).Once()
+		rm.EXPECT().FinishCbtSession(mock.Anything, "res", "snap").Return(nil).Once()
+
+		stream := &allocatedStream{ctx: t.Context()}
+		require.NoError(t, d.GetMetadataAllocated(&csi.GetMetadataAllocatedRequest{SnapshotId: cbtSnapshotID}, stream))
+		assert.Empty(t, stream.sent)
+	})
+
+	// The stream must fail, not end as if complete, when LINSTOR fails or the
+	// client goes away after the first message.
+	for _, tc := range []struct {
+		name  string
+		page2 func(cancel context.CancelFunc) func(ctx context.Context, _, _ string, _ int, _ ...*lapi.CbtExtentsOpts) (lapi.CbtExtents, error)
+		want  codes.Code
+	}{
+		{"LINSTOR fails on page 2", func(context.CancelFunc) func(context.Context, string, string, int, ...*lapi.CbtExtentsOpts) (lapi.CbtExtents, error) {
+			return func(context.Context, string, string, int, ...*lapi.CbtExtentsOpts) (lapi.CbtExtents, error) {
+				return lapi.CbtExtents{}, errors.New("drbdmeta failed")
+			}
+		}, codes.Internal},
+		{"cancelled on page 2", func(cancel context.CancelFunc) func(context.Context, string, string, int, ...*lapi.CbtExtentsOpts) (lapi.CbtExtents, error) {
+			return func(ctx context.Context, _, _ string, _ int, _ ...*lapi.CbtExtentsOpts) (lapi.CbtExtents, error) {
+				cancel()
+				<-ctx.Done()
+
+				return lapi.CbtExtents{}, ctx.Err()
+			}
+		}, codes.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			d, rm, nm := snapshotMetadataDriver(t)
+			rm.EXPECT().GetSnapshot(mock.Anything, "res", "snap").Return(lapi.Snapshot{
+				Nodes: []string{"n1"}, Flags: []string{lapiconsts.FlagSuccessful, lapiconsts.FlagCbt},
+				VolumeDefinitions: []lapi.SnapshotVolumeDefinition{{VolumeNumber: 0}},
+			}, nil).Once()
+			rm.EXPECT().GetAll(mock.Anything, "res").Return([]lapi.Resource{{Name: "res", NodeName: "n1"}}, nil).Once()
+			nm.EXPECT().Get(mock.Anything, "n1").Return(lapi.Node{Name: "n1", ConnectionStatus: "ONLINE"}, nil).Once()
+			rm.EXPECT().StartCbtSession(mock.Anything, "res", "snap", "n1").Return(lapi.CbtSession{}, nil).Once()
+			rm.EXPECT().GetCbtExtents(mock.Anything, "res", "snap", 0, mock.Anything).Return(lapi.CbtExtents{
+				VolumeSize: size, Extents: []lapi.CbtExtent{{Start: 0, Length: 4096}}, NextOffset: 4096,
+			}, nil).Once()
+			rm.EXPECT().GetCbtExtents(mock.Anything, "res", "snap", 0, mock.Anything).RunAndReturn(tc.page2(cancel)).Once()
+			rm.EXPECT().FinishCbtSession(mock.Anything, "res", "snap").Return(nil).Once()
+
+			stream := &allocatedStream{ctx: ctx}
+			err := d.GetMetadataAllocated(&csi.GetMetadataAllocatedRequest{SnapshotId: cbtSnapshotID}, stream)
+
+			assert.Equal(t, tc.want, status.Code(err))
+			assert.Len(t, stream.sent, 1)
+		})
+	}
+
+	t.Run("starting offset reaches LINSTOR", func(t *testing.T) {
+		t.Parallel()
+
+		d, rm, nm := snapshotMetadataDriver(t)
+		rm.EXPECT().GetSnapshot(mock.Anything, "res", "snap").Return(lapi.Snapshot{
+			Nodes: []string{"n1"}, Flags: []string{lapiconsts.FlagSuccessful, lapiconsts.FlagCbt},
+			VolumeDefinitions: []lapi.SnapshotVolumeDefinition{{VolumeNumber: 0}},
+		}, nil).Once()
+		rm.EXPECT().GetAll(mock.Anything, "res").Return([]lapi.Resource{{Name: "res", NodeName: "n1"}}, nil).Once()
+		nm.EXPECT().Get(mock.Anything, "n1").Return(lapi.Node{Name: "n1", ConnectionStatus: "ONLINE"}, nil).Once()
+		rm.EXPECT().StartCbtSession(mock.Anything, "res", "snap", "n1").Return(lapi.CbtSession{}, nil).Once()
+		rm.EXPECT().GetCbtExtents(mock.Anything, "res", "snap", 0, mock.MatchedBy(func(opts []*lapi.CbtExtentsOpts) bool {
+			return len(opts) == 1 && opts[0].StartOffset == size
+		})).Return(lapi.CbtExtents{VolumeSize: size}, nil).Once()
+		rm.EXPECT().FinishCbtSession(mock.Anything, "res", "snap").Return(nil).Once()
+
+		stream := &allocatedStream{ctx: t.Context()}
+		require.NoError(t, d.GetMetadataAllocated(&csi.GetMetadataAllocatedRequest{SnapshotId: cbtSnapshotID, StartingOffset: size}, stream))
+		assert.Empty(t, stream.sent)
+	})
+
+	t.Run("client gone", func(t *testing.T) {
+		t.Parallel()
+
+		// The status of the failed Send is returned as it is, and the session
+		// is still finished.
+		d, rm, nm := snapshotMetadataDriver(t)
+		expectSession(rm, nm)
+
+		stream := &allocatedStream{ctx: t.Context(), sendErr: status.Error(codes.Canceled, "context canceled")}
+		err := d.GetMetadataAllocated(&csi.GetMetadataAllocatedRequest{SnapshotId: cbtSnapshotID}, stream)
+
+		assert.Equal(t, codes.Canceled, status.Code(err))
+		assert.Len(t, stream.sent, 1)
+	})
+}
+
+func TestSnapshotMetadataError(t *testing.T) {
+	t.Parallel()
+
+	testcases := []struct {
+		name string
+		err  error
+		want codes.Code
+	}{
+		{name: "offset beyond the end", err: &client.OffsetOutOfRangeError{Offset: 2 << 20, VolumeSize: 1 << 20}, want: codes.OutOfRange},
+		{name: "no CBT data", err: &client.CbtUnavailableError{Snapshot: "snap", Reason: "no CBT"}, want: codes.FailedPrecondition},
+		{name: "session busy", err: &client.CbtSessionBusyError{Snapshot: "snap"}, want: codes.Aborted},
+		{name: "no node online", err: &client.CbtNodeUnavailableError{Snapshot: "snap", Nodes: []string{"n1"}}, want: codes.Unavailable},
+		{name: "node not connected", err: fmt.Errorf("failed to start CBT session: %w", lapi.ApiCallRcErr(lapiconsts.FailNotConnected)), want: codes.Unavailable},
+		{name: "snapshot not found", err: fmt.Errorf("failed to get snapshot: %w", lapi.NotFoundError), want: codes.NotFound},
+		{name: "cancelled", err: context.Canceled, want: codes.Canceled},
+		{name: "deadline", err: fmt.Errorf("failed to get CBT extents: %w", context.DeadlineExceeded), want: codes.DeadlineExceeded},
+		{name: "status kept", err: status.Error(codes.Unavailable, "transport is closing"), want: codes.Unavailable},
+		{name: "anything else", err: errors.New("unexpected CBT extents"), want: codes.Internal},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tc.want, status.Code(snapshotMetadataError("GetMetadataAllocated", cbtSnapshotID, tc.err)))
+		})
+	}
+}

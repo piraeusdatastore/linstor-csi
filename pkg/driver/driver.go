@@ -84,6 +84,7 @@ type Driver struct {
 	csi.UnimplementedControllerServer
 	csi.UnimplementedNodeServer
 	csi.UnimplementedGroupControllerServer
+	csi.UnimplementedSnapshotMetadataServer
 }
 
 // NewDriver builds up a driver, using the given LINSTOR client for all
@@ -1727,6 +1728,7 @@ func (d *Driver) Serve(ctx context.Context, listener net.Listener) error {
 	csi.RegisterControllerServer(srv, d)
 	csi.RegisterNodeServer(srv, d)
 	csi.RegisterGroupControllerServer(srv, d)
+	csi.RegisterSnapshotMetadataServer(srv, d)
 
 	// Stop the server gracefully once the caller cancels the context.
 	stop := context.AfterFunc(ctx, srv.GracefulStop)
