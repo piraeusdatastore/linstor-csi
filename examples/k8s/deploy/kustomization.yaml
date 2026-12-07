@@ -24,7 +24,7 @@ images:
   newTag: v8.7.1
 - name: linstor-csi
   newName: quay.io/piraeusdatastore/piraeus-csi
-  newTag: v1.13.3
+  newTag: v1.13.4
 patches:
 - path: controller-patch.yaml
 - path: daemonset-patch.yaml
