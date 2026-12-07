@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Listing the snapshots of a volume page by page no longer stops early when a snapshot
   is being deleted or belongs to another volume of a consistency group.
+- Volume stats for raw block volumes report the size of the device instead of the
+  usage of the file system that holds the device node.
 
 ## [1.13.4] - 2026-12-07
 
@@ -18,8 +20,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Snapshots in a consistency group report the size of their own volume instead of
   the size of the group's first volume, so they can be restored into a PVC of the
   original size.
-- Volume stats for raw block volumes report the size of the device instead of the
-  usage of the file system that holds the device node.
 
 ### Security
 

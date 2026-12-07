@@ -3207,7 +3207,7 @@ func (s *Linstor) GetVolumeStats(path string) (volume.VolumeStats, error) {
 
 	// A block volume is the device node itself, statfs would report the file system holding the node (devtmpfs).
 	if stat.Mode&unix.S_IFMT == unix.S_IFBLK {
-		size, err := blockDeviceSize(path)
+		size, err := blockDeviceSize(&stat)
 		if err != nil {
 			return volume.VolumeStats{}, err
 		}
@@ -3232,20 +3232,24 @@ func (s *Linstor) GetVolumeStats(path string) (volume.VolumeStats, error) {
 	}, nil
 }
 
-// blockDeviceSize returns the size of the block device at path in bytes.
-func blockDeviceSize(path string) (int64, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, fmt.Errorf("failed to open block device: %w", err)
-	}
-	defer f.Close()
+// blockDeviceSize returns the size of the block device in bytes. It is read from sysfs, so the device is never
+// opened: DRBD restricts opens, and closing it again could trigger an auto-demote.
+func blockDeviceSize(stat *unix.Stat_t) (int64, error) {
+	rdev := uint64(stat.Rdev)
+	p := fmt.Sprintf("/sys/dev/block/%d:%d/size", unix.Major(rdev), unix.Minor(rdev))
 
-	size, err := f.Seek(0, io.SeekEnd)
+	raw, err := os.ReadFile(p)
 	if err != nil {
-		return 0, fmt.Errorf("failed to get size of block device: %w", err)
+		return 0, fmt.Errorf("failed to read block device size: %w", err)
 	}
 
-	return size, nil
+	sectors, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("failed to parse block device size %q: %w", raw, err)
+	}
+
+	// sysfs always counts in 512-byte sectors, independent of the logical block size.
+	return sectors * 512, nil
 }
 
 func (s *Linstor) NodeExpand(target string) error {
