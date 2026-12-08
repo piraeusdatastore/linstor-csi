@@ -2607,17 +2607,9 @@ func (s *Linstor) FindSnapsBySource(ctx context.Context, sourceVol *volume.Info,
 
 	log.Debug("fetching snapshots for resource definition")
 
-	if limit == 0 {
-		// if set to 0 the Offset parameter is ignored, so we use MaxInt as substitute for "unlimited"
-		limit = math.MaxInt32
-	}
-
-	opts := &lapi.ListOpts{
-		Offset: start,
-		Limit:  limit,
-	}
-
-	snaps, err := s.client.Resources.GetSnapshots(ctx, sourceVol.ResourceName, opts)
+	// Page after filtering: snapshots that fail to convert or don't include the source volume would otherwise
+	// make a page come back short, which ListSnapshots treats as the last page.
+	snaps, err := s.client.Resources.GetSnapshots(ctx, sourceVol.ResourceName)
 	if nil404(err) != nil {
 		return nil, fmt.Errorf("failed to fetch list of snapshots: %w", err)
 	}
@@ -2639,6 +2631,14 @@ func (s *Linstor) FindSnapsBySource(ctx context.Context, sourceVol *volume.Info,
 				result = append(result, csiSnap)
 			}
 		}
+	}
+
+	if start > 0 {
+		result = result[min(len(result), start):]
+	}
+
+	if limit > 0 {
+		result = result[:min(len(result), limit)]
 	}
 
 	return result, nil

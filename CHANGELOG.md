@@ -6,6 +6,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Listing the snapshots of a volume page by page no longer stops early when a snapshot
+  is being deleted or belongs to another volume of a consistency group.
+
 ## [1.13.4] - 2026-12-07
 
 ### Fixed
