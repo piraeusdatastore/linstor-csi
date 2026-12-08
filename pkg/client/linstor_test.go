@@ -1413,3 +1413,60 @@ func TestLinstor_schedulableFirst(t *testing.T) {
 
 	assert.Equal(t, []string{"node-4", "node-2", "node-3", "node-1"}, cl.schedulableFirst(t.Context(), []string{"node-3", "node-4", "node-1", "node-2"}))
 }
+
+func TestLinstor_FindSnapsBySourcePagesAfterFiltering(t *testing.T) {
+	snap := func(name string, vnr int32, flags ...string) lapi.Snapshot {
+		return lapi.Snapshot{
+			Name:              name,
+			ResourceName:      "res",
+			Flags:             append([]string{lapiconsts.FlagSuccessful}, flags...),
+			VolumeDefinitions: []lapi.SnapshotVolumeDefinition{{VolumeNumber: vnr, SizeKib: 1024, VolumeDefinitionProps: map[string]string{linstor.PropertyCSIVolumeName: "pvc"}}},
+			Snapshots:         []lapi.SnapshotNode{{CreateTimestamp: &lapi.TimeStampMs{}}},
+		}
+	}
+
+	all := []lapi.Snapshot{
+		snap("snap-a", 0),
+		snap("snap-b", 0, lapiconsts.FlagDelete), // being deleted, can't be converted
+		snap("snap-c", 1),                        // other member of the consistency group
+		snap("snap-d", 0),
+		snap("snap-e", 0),
+	}
+
+	// Page like LINSTOR does when list options are passed.
+	getSnapshots := func(_ context.Context, _ string, opts ...*lapi.ListOpts) ([]lapi.Snapshot, error) {
+		result := all
+		for _, o := range opts {
+			result = result[min(len(result), o.Offset):]
+			if o.Limit > 0 {
+				result = result[:min(len(result), o.Limit)]
+			}
+		}
+
+		return result, nil
+	}
+
+	m := mocks.ResourceProvider{}
+	m.EXPECT().GetSnapshots(mock.Anything, "res").RunAndReturn(getSnapshots).Maybe()
+	m.EXPECT().GetSnapshots(mock.Anything, "res", mock.Anything).RunAndReturn(getSnapshots).Maybe()
+
+	cl := Linstor{client: &lc.HighLevelClient{Client: &lapi.Client{Resources: &m}}, log: logrus.WithField("test", t.Name())}
+	source := &volume.Info{ID: volume.ID{ResourceName: "res", VolumeNumber: 0}}
+
+	names := func(start, limit int) []string {
+		snaps, err := cl.FindSnapsBySource(t.Context(), source, start, limit)
+		require.NoError(t, err)
+
+		var result []string
+		for _, s := range snaps {
+			result = append(result, s.SnapshotName)
+		}
+
+		return result
+	}
+
+	assert.Equal(t, []string{"snap-a", "snap-d"}, names(0, 2))
+	assert.Equal(t, []string{"snap-e"}, names(2, 2))
+	assert.Empty(t, names(4, 2))
+	assert.Equal(t, []string{"snap-a", "snap-d", "snap-e"}, names(0, 0))
+}
