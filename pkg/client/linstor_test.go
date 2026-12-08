@@ -1470,3 +1470,71 @@ func TestLinstor_FindSnapsBySourcePagesAfterFiltering(t *testing.T) {
 	assert.Empty(t, names(4, 2))
 	assert.Equal(t, []string{"snap-a", "snap-d", "snap-e"}, names(0, 0))
 }
+
+func TestLinstor_ListSnapsWithS3Backups(t *testing.T) {
+	t.Parallel()
+
+	ts := &lapi.TimeStampMs{Time: time.Unix(1765525033, 0)}
+	uploading := lapi.Snapshot{
+		Name:         "snap-uploading",
+		ResourceName: "pvc-a",
+		SnapshotDefinitionProps: map[string]string{
+			lapiconsts.NamespcBackupShipping + "/Source/s3/BackupTargetRemote":   "s3",
+			lapiconsts.NamespcBackupShipping + "/Source/s3/BackupStartTimestamp": "1765525033750",
+			lapiconsts.NamespcBackupShipping + "/Source/s3/ShippingStatus":       "Upload",
+		},
+		VolumeDefinitions: []lapi.SnapshotVolumeDefinition{{VolumeNumber: 0, SizeKib: 1024}},
+		Snapshots:         []lapi.SnapshotNode{{SnapshotName: "snap-uploading", CreateTimestamp: ts}},
+	}
+	// Restored into a resource and snapshot with the same names as the backup's origin.
+	downloading := lapi.Snapshot{
+		Name:         "snap-restoring",
+		ResourceName: "pvc-d",
+		SnapshotDefinitionProps: map[string]string{
+			lapiconsts.NamespcBackupShipping + "/Target/BackupSrcRemote": "s3",
+			lapiconsts.NamespcBackupShipping + "/Target/ShippingStatus":  "Download",
+		},
+		VolumeDefinitions: []lapi.SnapshotVolumeDefinition{{VolumeNumber: 0, SizeKib: 1024}},
+		Snapshots:         []lapi.SnapshotNode{{SnapshotName: "snap-restoring", CreateTimestamp: ts}},
+	}
+	backups := &lapi.BackupList{Linstor: map[string]lapi.Backup{
+		"uploading": {Id: "uploading", OriginRsc: "pvc-a", OriginSnap: "snap-uploading", StartTimestamp: ts, Vlms: []lapi.BackupVolumes{{}}, Shipping: true},
+		"done":      {Id: "done", OriginRsc: "pvc-b", OriginSnap: "snap-done", StartTimestamp: ts, Vlms: []lapi.BackupVolumes{{}}, Success: true, Restorable: true},
+		"failed":    {Id: "failed", OriginRsc: "pvc-c", OriginSnap: "snap-failed", StartTimestamp: ts, Vlms: []lapi.BackupVolumes{{}}},
+		"restoring": {Id: "restoring", OriginRsc: "pvc-d", OriginSnap: "snap-restoring", StartTimestamp: ts, Vlms: []lapi.BackupVolumes{{}}, Success: true, Restorable: true},
+		// Incremental backup that uploaded fine, but whose base backup is gone.
+		"no-base": {Id: "no-base", OriginRsc: "pvc-e", OriginSnap: "snap-no-base", StartTimestamp: ts, Vlms: []lapi.BackupVolumes{{}}, Success: true},
+	}}
+
+	resources := mocks.ResourceProvider{}
+	resources.EXPECT().GetSnapshotView(mock.Anything).Return([]lapi.Snapshot{uploading, downloading}, nil)
+
+	remotes := mocks.RemoteProvider{}
+	remotes.EXPECT().GetAll(mock.Anything).Return(lapi.RemoteList{S3Remotes: []lapi.S3Remote{{RemoteName: "s3"}}}, nil)
+
+	backupProvider := mocks.BackupProvider{}
+	backupProvider.EXPECT().GetAll(mock.Anything, "s3", "", "").Return(backups, nil)
+
+	cl := Linstor{
+		client: &lc.HighLevelClient{Client: &lapi.Client{Resources: &resources, Remote: &remotes, Backup: &backupProvider}},
+		log:    logrus.WithField("test", t.Name()),
+	}
+
+	snaps, err := cl.ListSnaps(context.Background(), 0, 0)
+	assert.NoError(t, err)
+
+	got := make(map[string]*volume.Snapshot, len(snaps))
+	for _, snap := range snaps {
+		got[snap.SnapshotName] = snap
+	}
+
+	assert.Len(t, got, 5)
+	// The snapshot in the cluster wins over its backup that is still uploading
+	assert.False(t, got["snap-uploading"].ReadyToUse)
+	assert.Equal(t, int64(1024*KiB), got["snap-uploading"].SizeBytes)
+	assert.True(t, got["snap-done"].ReadyToUse)
+	assert.False(t, got["snap-failed"].ReadyToUse)
+	// The finished backup wins over the snapshot still being downloaded from it
+	assert.True(t, got["snap-restoring"].ReadyToUse)
+	assert.False(t, got["snap-no-base"].ReadyToUse)
+}

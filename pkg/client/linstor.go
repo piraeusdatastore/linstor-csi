@@ -2664,6 +2664,9 @@ func (s *Linstor) ListSnaps(ctx context.Context, start, limit int) ([]*volume.Sn
 	log.WithField("snaps", snaps).Trace("got snapshots")
 
 	foundIds := make(map[string]*volume.Snapshot)
+	// IDs of in-cluster snapshots that are being (or were) uploaded to a remote. These win over the backup
+	// with the same ID, since they know the size and whether the upload finished.
+	uploadSources := make(map[string]bool)
 
 	for _, lsnap := range snaps {
 		log := log.WithField("snap", lsnap)
@@ -2676,9 +2679,15 @@ func (s *Linstor) ListSnaps(ctx context.Context, start, limit int) ([]*volume.Sn
 			continue
 		}
 
+		isUploadSource := hasBackupSourceProps(&lsnap)
+
 		for _, csiSnap := range csiSnaps {
 			SetSnapshotType(&csiSnap.SnapshotId, remotes)
 			foundIds[csiSnap.String()] = csiSnap
+
+			if isUploadSource {
+				uploadSources[csiSnap.String()] = true
+			}
 		}
 	}
 
@@ -2700,11 +2709,6 @@ func (s *Linstor) ListSnaps(ctx context.Context, start, limit int) ([]*volume.Sn
 		bMap := list.Linstor
 
 		for k := range bMap {
-			if _, ok := foundIds[bMap[k].OriginSnap]; ok {
-				log.WithField("backup", bMap[k].Id).Trace("skipping backup already in cluster")
-				continue
-			}
-
 			if len(bMap[k].Vlms) != 1 {
 				log.WithField("backup", bMap[k].Id).Trace("skipping backup with wrong number of volumes")
 				continue
@@ -2723,10 +2727,20 @@ func (s *Linstor) ListSnaps(ctx context.Context, start, limit int) ([]*volume.Sn
 					SnapshotName: bMap[k].OriginSnap,
 				},
 				CreationTime: bMap[k].StartTimestamp.Time,
-				ReadyToUse:   true,
+				// Same condition as findS3BackupInRemote: a backup still being shipped, one that failed, or an
+				// incremental backup whose base is gone can't be restored.
+				ReadyToUse: bMap[k].Restorable,
 				// At this point, we don't know the size of the snapshot, that would require a separate REST call,
 				// which we skip for performance reasons. This field is optional.
 				SizeBytes: 0,
+			}
+
+			// A snapshot being uploaded has the same ID as its backup. Keep what the cluster reports for it.
+			// A snapshot being downloaded from this backup also has the same ID, but there the backup
+			// is complete, so the backup entry replaces it.
+			if uploadSources[snap.String()] {
+				log.WithField("backup", bMap[k].Id).Trace("skipping backup of snapshot in cluster")
+				continue
 			}
 
 			foundIds[snap.String()] = &snap
@@ -2879,6 +2893,17 @@ func SetSnapshotType(snapId *volume.SnapshotId, remotes lapi.RemoteList) {
 		snapId.Remote = ""
 		snapId.Type = volume.SnapshotTypeInCluster
 	}
+}
+
+// hasBackupSourceProps reports whether the snapshot is the source of an upload to a remote (LINSTOR >= 1.33).
+func hasBackupSourceProps(snap *lapi.Snapshot) bool {
+	for k := range snap.SnapshotDefinitionProps {
+		if strings.HasPrefix(k, lapiconsts.NamespcBackupShipping+"/Source/") {
+			return true
+		}
+	}
+
+	return false
 }
 
 // GetSnapshotRemoteAndReadiness returns the snapshots primary remote and readiness.
