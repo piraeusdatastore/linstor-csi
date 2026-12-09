@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Changed block tracking for backups through the alpha CSI `SnapshotMetadata` service, for
+  snapshots of a VolumeSnapshotClass with `snap.linstor.csi.linbit.com/changed-block-tracking: "true"`.
+  Requires LINSTOR 1.36.0 and the external-snapshot-metadata sidecar.
+
 ## [1.13.4] - 2026-12-07
 
 ### Fixed

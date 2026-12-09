@@ -192,6 +192,12 @@ type Snapshot struct {
 	PartOfConsistencyGroup bool
 }
 
+// BlockRange is the byte range [Offset, Offset+Length) of a volume or snapshot.
+type BlockRange struct {
+	Offset int64
+	Length int64
+}
+
 // VolumeStats provides details about filesystem usage.
 type VolumeStats struct {
 	AvailableBytes  int64

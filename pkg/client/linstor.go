@@ -36,6 +36,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	lapiconsts "github.com/LINBIT/golinstor"
@@ -82,6 +83,14 @@ type Linstor struct {
 	pollInterval   time.Duration
 	// nodeSchedulable reports whether new pods can be scheduled on a node.
 	nodeSchedulable func(ctx context.Context, node string) (bool, error)
+	// cbtClaims holds the LINSTOR snapshots, as "resource/snapshot", that a
+	// request of this process may have a CBT session on. LINSTOR does not know
+	// who opened a session, so a session on an unclaimed snapshot is treated as
+	// left behind by a previous process and finished, also one of another
+	// controller replica or one opened with the LINSTOR client. The value is
+	// the zero time for a running request, or the time until which a start
+	// without an answer keeps the claim.
+	cbtClaims sync.Map
 }
 
 // NewLinstor returns a high-level linstor client for CSI applications to interact with
@@ -664,12 +673,13 @@ func staleQoSProps(requested map[string]string) []string {
 
 // reconcileInheritedProperties applies the requested properties to a resource definition that was created by
 // restoring a snapshot or cloning another volume. LINSTOR copies all properties of the source, so IO QoS limits
-// that the new volume does not request, and for a block volume the file system properties, would otherwise be
-// inherited from the source volume.
+// that the new volume does not request, for a block volume the file system properties, and the CBT records of
+// the source's snapshots would otherwise be inherited from the source volume.
 func (s *Linstor) reconcileInheritedProperties(ctx context.Context, vol *volume.Info) error {
 	return s.client.ResourceDefinitions.Modify(ctx, vol.ResourceName, lapi.GenericPropsModify{
-		OverrideProps: vol.Properties,
-		DeleteProps:   append(staleQoSProps(vol.Properties), blockVolumeFileSystemProps(vol.FsType)...),
+		OverrideProps:    vol.Properties,
+		DeleteProps:      append(staleQoSProps(vol.Properties), blockVolumeFileSystemProps(vol.FsType)...),
+		DeleteNamespaces: []string{linstor.PropertyCbtNamespace},
 	})
 }
 
@@ -1276,7 +1286,7 @@ func (s *Linstor) SnapCreate(ctx context.Context, id string, params *volume.Snap
 	var err error
 
 	if params.Type == volume.SnapshotTypeInCluster {
-		lsnaps, err = s.createInClusterSnapshots(ctx, id, sourceResources.UnsortedList()...)
+		lsnaps, err = s.createInClusterSnapshots(ctx, id, params.ChangedBlockTracking, sourceResources.UnsortedList()...)
 	} else {
 		lsnaps, err = s.reconcileBackup(ctx, id, params, sourceResources.UnsortedList()...)
 	}
@@ -1306,7 +1316,7 @@ func (s *Linstor) SnapCreate(ctx context.Context, id string, params *volume.Snap
 	return result, nil
 }
 
-func (s *Linstor) createInClusterSnapshots(ctx context.Context, id string, sourceResourceNames ...string) ([]lapi.Snapshot, error) {
+func (s *Linstor) createInClusterSnapshots(ctx context.Context, id string, cbt bool, sourceResourceNames ...string) ([]lapi.Snapshot, error) {
 	log := s.log.WithField("id", id)
 
 	log.Debug("Creating in-cluster snapshot")
@@ -1314,10 +1324,16 @@ func (s *Linstor) createInClusterSnapshots(ctx context.Context, id string, sourc
 	snapConfigs := make([]lapi.Snapshot, 0, len(sourceResourceNames))
 
 	for _, sourceResource := range sourceResourceNames {
-		snapConfigs = append(snapConfigs, lapi.Snapshot{
+		snapConfig := lapi.Snapshot{
 			Name:         id,
 			ResourceName: sourceResource,
-		})
+		}
+
+		if cbt {
+			snapConfig.Flags = []string{lapiconsts.FlagCbt}
+		}
+
+		snapConfigs = append(snapConfigs, snapConfig)
 	}
 
 	err := s.client.Resources.CreateSnapshots(ctx, snapConfigs...)
@@ -1336,7 +1352,42 @@ func (s *Linstor) createInClusterSnapshots(ctx context.Context, id string, sourc
 		return snapshot.Name != id
 	})
 
+	if cbt {
+		for i := range lsnap {
+			// The snapshot exists either way, and a retry would not get here
+			// again: without the record, a delta to this snapshot falls back
+			// to a full backup.
+			if err := s.recordCbtBase(ctx, &lsnap[i]); err != nil {
+				log.WithError(err).WithField("resource", lsnap[i].ResourceName).Warn("failed to record the CBT base of the snapshot, continuing without it")
+			}
+		}
+	}
+
 	return lsnap, nil
+}
+
+// recordCbtBase stores on the resource definition which CBT snapshot came
+// before the new snapshot, see linstor.PropertyCbtBasePrefix.
+func (s *Linstor) recordCbtBase(ctx context.Context, snap *lapi.Snapshot) error {
+	cbtID := snap.SnapshotDefinitionProps[lapiconsts.NamespcCbt+"/"+lapiconsts.KeyCbtId]
+	if cbtID == "" {
+		return fmt.Errorf("snapshot has no %s/%s property, changed block tracking needs LINSTOR 1.36.0", lapiconsts.NamespcCbt, lapiconsts.KeyCbtId)
+	}
+
+	rd, err := s.client.ResourceDefinitions.Get(ctx, snap.ResourceName)
+	if err != nil {
+		return fmt.Errorf("failed to get resource definition: %w", err)
+	}
+
+	props := map[string]string{linstor.PropertyCbtLast: snap.Name + "/" + cbtID}
+
+	// A snapshot created again under the same name after a failed attempt
+	// has no base: the old one was itself.
+	if last := rd.Props[linstor.PropertyCbtLast]; last != "" && !strings.HasPrefix(last, snap.Name+"/") {
+		props[linstor.PropertyCbtBasePrefix+snap.Name] = last
+	}
+
+	return s.client.ResourceDefinitions.Modify(ctx, snap.ResourceName, lapi.GenericPropsModify{OverrideProps: props})
 }
 
 // reconcileBackup ensure a backup exists at the given remote
@@ -1712,13 +1763,38 @@ func (s *Linstor) SnapDelete(ctx context.Context, snap *volume.SnapshotId) error
 		return fmt.Errorf("failed to remove snapshot: %w", err)
 	}
 
-	err = s.client.Resources.DeleteSnapshot(ctx, snap.SourceName, snap.SnapshotName, &lapi.SnapshotDeleteOpts{
+	deleteOpts := &lapi.SnapshotDeleteOpts{
 		// Delete the resource definition along with its last snapshot, without a client-side
 		// check-then-delete race.
 		DeleteEmptyResourceDefinition: true,
-	})
+	}
+
+	err = s.client.Resources.DeleteSnapshot(ctx, snap.SourceName, snap.SnapshotName, deleteOpts)
+	if errors.Is(err, lapi.ApiCallRcErr(lapiconsts.FailInUse)) && s.claimCbtSnapshot(snap) {
+		// A stale CBT session may block it. Without one (404), something else
+		// uses the snapshot and the error stands.
+		switch ferr := s.finishCbtSession(ctx, snap); {
+		case ferr == nil:
+			log.Warn("finished a stale CBT session")
+
+			err = s.client.Resources.DeleteSnapshot(ctx, snap.SourceName, snap.SnapshotName, deleteOpts)
+		case nil404(ferr) != nil:
+			log.WithError(ferr).Warn("failed to finish stale CBT session")
+		}
+
+		s.releaseCbtSnapshot(snap)
+	}
+
 	if nil404(err) != nil {
 		return fmt.Errorf("failed to remove snapshot: %w", err)
+	}
+
+	if key := linstor.PropertyCbtBasePrefix + snap.SnapshotName; rDef.Props[key] != "" {
+		// Gone with the resource definition if this was its last snapshot.
+		err = s.client.ResourceDefinitions.Modify(ctx, snap.SourceName, lapi.GenericPropsModify{DeleteProps: []string{key}})
+		if nil404(err) != nil {
+			return fmt.Errorf("failed to remove CBT base of snapshot: %w", err)
+		}
 	}
 
 	err = s.deleteResourceGroupIfUnused(ctx, rDef.ResourceGroupName)

@@ -35,6 +35,7 @@ import (
 	"strings"
 
 	lc "github.com/LINBIT/golinstor"
+	lapi "github.com/LINBIT/golinstor/client"
 	"github.com/LINBIT/golinstor/devicelayerkind"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/kubernetes-csi/csi-lib-utils/protosanitizer"
@@ -84,6 +85,7 @@ type Driver struct {
 	csi.UnimplementedControllerServer
 	csi.UnimplementedNodeServer
 	csi.UnimplementedGroupControllerServer
+	csi.UnimplementedSnapshotMetadataServer
 }
 
 // NewDriver builds up a driver, using the given LINSTOR client for all
@@ -232,6 +234,11 @@ func (d *Driver) GetPluginCapabilities(ctx context.Context, req *csi.GetPluginCa
 			{Type: &csi.PluginCapability_Service_{
 				Service: &csi.PluginCapability_Service{
 					Type: csi.PluginCapability_Service_GROUP_CONTROLLER_SERVICE,
+				},
+			}},
+			{Type: &csi.PluginCapability_Service_{
+				Service: &csi.PluginCapability_Service{
+					Type: csi.PluginCapability_Service_SNAPSHOT_METADATA_SERVICE,
 				},
 			}},
 			{Type: &csi.PluginCapability_VolumeExpansion_{
@@ -1569,6 +1576,11 @@ func (d *Driver) CreateVolumeGroupSnapshot(ctx context.Context, req *csi.CreateV
 
 	if len(existingSnaps) == 0 {
 		existingSnaps, err = d.linstorClient.SnapCreate(ctx, id, params, sources...)
+		if errors.Is(err, lapi.ApiCallRcErr(lc.FailCbtNotSupported)) {
+			// Checked before LINSTOR creates the snapshot; a retry fails the same way.
+			return nil, status.Errorf(codes.FailedPrecondition, "failed to create snapshot: the volume does not support %s/changed-block-tracking: %v", linstor.SnapshotParameterNamespace, err)
+		}
+
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to create snapshot: %v", err)
 		}
@@ -1727,6 +1739,7 @@ func (d *Driver) Serve(ctx context.Context, listener net.Listener) error {
 	csi.RegisterControllerServer(srv, d)
 	csi.RegisterNodeServer(srv, d)
 	csi.RegisterGroupControllerServer(srv, d)
+	csi.RegisterSnapshotMetadataServer(srv, d)
 
 	// Stop the server gracefully once the caller cancels the context.
 	stop := context.AfterFunc(ctx, srv.GracefulStop)
