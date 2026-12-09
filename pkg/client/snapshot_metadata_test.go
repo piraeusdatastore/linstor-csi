@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"syscall"
 	"testing"
+	"time"
 
 	lapiconsts "github.com/LINBIT/golinstor"
 	lapi "github.com/LINBIT/golinstor/client"
@@ -205,6 +206,7 @@ func TestSnapAllocated(t *testing.T) {
 			{size, []volume.BlockRange{{Offset: 0, Length: 4096}}},
 			{size, []volume.BlockRange{{Offset: 983040, Length: 65536}}},
 		}, got)
+		assert.True(t, cl.claimCbtSnapshot(snap), "the claim is released")
 	})
 
 	t.Run("ranges touching at a page boundary", func(t *testing.T) {
@@ -325,6 +327,156 @@ func TestSnapAllocated(t *testing.T) {
 		require.ErrorAs(t, cl.SnapAllocated(context.Background(), snap, 0, collectRanges(t, new([]sentRanges))), &busy)
 	})
 
+	t.Run("stale session", func(t *testing.T) {
+		t.Parallel()
+
+		// No request of this process holds the snapshot, so the session was
+		// left by a previous process.
+		cl, m := cbtSnapshotClient(t)
+		logger, hook := logtest.NewNullLogger()
+		cl.log = logger.WithField("test", t.Name())
+
+		m.EXPECT().StartCbtSession(mock.Anything, "res", "snap", "n1").Return(lapi.CbtSession{}, apiCallError(lapiconsts.FailInUse)).Once()
+		m.EXPECT().FinishCbtSession(mock.Anything, "res", "snap").Return(nil).Once()
+		m.EXPECT().StartCbtSession(mock.Anything, "res", "snap", "n1").Return(lapi.CbtSession{}, nil).Once()
+		m.EXPECT().GetCbtExtents(mock.Anything, "res", "snap", 0, extentsOpts(0, zero)).Return(lapi.CbtExtents{
+			VolumeSize: size, Extents: []lapi.CbtExtent{{Start: 0, Length: size}},
+		}, nil).Once()
+		m.EXPECT().FinishCbtSession(mock.Anything, "res", "snap").RunAndReturn(func(context.Context, string, string) error {
+			assert.False(t, cl.claimCbtSnapshot(snap), "the claim is held until the session is finished")
+
+			return nil
+		}).Once()
+
+		var got []sentRanges
+		require.NoError(t, cl.SnapAllocated(context.Background(), snap, 0, collectRanges(t, &got)))
+		assert.Equal(t, []sentRanges{{size, []volume.BlockRange{{Offset: 0, Length: size}}}}, got)
+		require.NotNil(t, hook.LastEntry())
+		assert.Equal(t, logrus.WarnLevel, hook.LastEntry().Level)
+	})
+
+	t.Run("stale session cannot be finished", func(t *testing.T) {
+		t.Parallel()
+
+		cl, m := cbtSnapshotClient(t)
+		m.EXPECT().StartCbtSession(mock.Anything, "res", "snap", "n1").Return(lapi.CbtSession{}, apiCallError(lapiconsts.FailInUse)).Once()
+		m.EXPECT().FinishCbtSession(mock.Anything, "res", "snap").Return(apiCallError(lapiconsts.FailInUse)).Once()
+
+		var busy *CbtSessionBusyError
+
+		require.ErrorAs(t, cl.SnapAllocated(context.Background(), snap, 0, collectRanges(t, new([]sentRanges))), &busy)
+		assert.True(t, cl.claimCbtSnapshot(snap), "the claim is released")
+	})
+
+	t.Run("session gone before the finish", func(t *testing.T) {
+		t.Parallel()
+
+		// Someone finished it in between: busy, and the client retries.
+		cl, m := cbtSnapshotClient(t)
+		m.EXPECT().StartCbtSession(mock.Anything, "res", "snap", "n1").Return(lapi.CbtSession{}, apiCallError(lapiconsts.FailInUse)).Once()
+		m.EXPECT().FinishCbtSession(mock.Anything, "res", "snap").Return(lapi.NotFoundError).Once()
+
+		var busy *CbtSessionBusyError
+
+		require.ErrorAs(t, cl.SnapAllocated(context.Background(), snap, 0, collectRanges(t, new([]sentRanges))), &busy)
+	})
+
+	t.Run("busy again after finishing a stale session", func(t *testing.T) {
+		t.Parallel()
+
+		// Another process started a session in between: it is not finished.
+		cl, m := cbtSnapshotClient(t)
+		m.EXPECT().StartCbtSession(mock.Anything, "res", "snap", "n1").Return(lapi.CbtSession{}, apiCallError(lapiconsts.FailInUse)).Twice()
+		m.EXPECT().FinishCbtSession(mock.Anything, "res", "snap").Return(nil).Once()
+
+		var busy *CbtSessionBusyError
+
+		require.ErrorAs(t, cl.SnapAllocated(context.Background(), snap, 0, collectRanges(t, new([]sentRanges))), &busy)
+	})
+
+	t.Run("cancelled while finishing a stale session", func(t *testing.T) {
+		t.Parallel()
+
+		cl, m := cbtSnapshotClient(t)
+		ctx, cancel := context.WithCancel(context.Background())
+
+		m.EXPECT().StartCbtSession(mock.Anything, "res", "snap", "n1").Return(lapi.CbtSession{}, apiCallError(lapiconsts.FailInUse)).Once()
+		m.EXPECT().FinishCbtSession(mock.Anything, "res", "snap").RunAndReturn(func(context.Context, string, string) error {
+			cancel()
+
+			return nil
+		}).Once()
+
+		require.ErrorIs(t, cl.SnapAllocated(ctx, snap, 0, collectRanges(t, new([]sentRanges))), context.Canceled)
+	})
+
+	t.Run("start without an answer keeps the claim", func(t *testing.T) {
+		t.Parallel()
+
+		// LINSTOR may still be starting the session: no request may finish it as
+		// a stale one until the start would have timed out.
+		cl, m := cbtSnapshotClient(t)
+		m.EXPECT().StartCbtSession(mock.Anything, "res", "snap", "n1").Return(lapi.CbtSession{}, context.DeadlineExceeded).Once()
+
+		require.ErrorIs(t, cl.SnapAllocated(context.Background(), snap, 0, collectRanges(t, new([]sentRanges))), context.DeadlineExceeded)
+		assert.False(t, cl.claimCbtSnapshot(snap), "the claim is kept")
+
+		cl.cbtClaims.Store(cbtClaimKey(snap), time.Now().Add(-time.Second))
+		assert.True(t, cl.claimCbtSnapshot(snap), "the claim ends at its time")
+	})
+
+	t.Run("claimed by another request", func(t *testing.T) {
+		t.Parallel()
+
+		// Volumes of a consistency group share the LINSTOR snapshot and so its
+		// session. Busy without asking LINSTOR.
+		cl, _, _ := cbtTestClient(t)
+
+		vol1 := *snap
+		vol1.VolumeNumber = 1
+		require.True(t, cl.claimCbtSnapshot(&vol1))
+
+		var busy *CbtSessionBusyError
+
+		require.ErrorAs(t, cl.SnapAllocated(context.Background(), snap, 0, collectRanges(t, new([]sentRanges))), &busy)
+	})
+
+	t.Run("concurrent requests", func(t *testing.T) {
+		t.Parallel()
+
+		cl, m := cbtSnapshotClient(t)
+		started := make(chan struct{})
+		proceed := make(chan struct{})
+
+		m.EXPECT().StartCbtSession(mock.Anything, "res", "snap", "n1").RunAndReturn(func(context.Context, string, string, string) (lapi.CbtSession, error) {
+			close(started)
+			<-proceed
+
+			return lapi.CbtSession{}, nil
+		}).Once()
+		m.EXPECT().GetCbtExtents(mock.Anything, "res", "snap", 0, extentsOpts(0, zero)).Return(lapi.CbtExtents{
+			VolumeSize: size, Extents: []lapi.CbtExtent{{Start: 0, Length: size}},
+		}, nil).Once()
+		m.EXPECT().FinishCbtSession(mock.Anything, "res", "snap").Return(nil).Once()
+
+		first := make(chan error, 1)
+
+		go func() {
+			first <- cl.SnapAllocated(context.Background(), snap, 0, func(int64, []volume.BlockRange) error { return nil })
+		}()
+
+		<-started
+
+		err := cl.SnapAllocated(context.Background(), snap, 0, collectRanges(t, new([]sentRanges)))
+
+		close(proceed)
+
+		var busy *CbtSessionBusyError
+
+		require.ErrorAs(t, err, &busy)
+		require.NoError(t, <-first)
+	})
+
 	t.Run("cancelled", func(t *testing.T) {
 		t.Parallel()
 
@@ -349,6 +501,29 @@ func TestSnapAllocated(t *testing.T) {
 			return nil
 		})
 		require.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("start outlives the request", func(t *testing.T) {
+		t.Parallel()
+
+		// LINSTOR goes on with a start after its client went away: wait for the
+		// answer, then finish the session.
+		cl, m := cbtSnapshotClient(t)
+		ctx, cancel := context.WithCancel(context.Background())
+
+		m.EXPECT().StartCbtSession(mock.Anything, "res", "snap", "n1").RunAndReturn(func(ctx context.Context, _, _, _ string) (lapi.CbtSession, error) {
+			cancel()
+
+			assert.NoError(t, ctx.Err(), "start must not use the request's context")
+
+			_, ok := ctx.Deadline()
+			assert.True(t, ok, "start must have a timeout")
+
+			return lapi.CbtSession{}, nil
+		}).Once()
+		m.EXPECT().FinishCbtSession(mock.Anything, "res", "snap").Return(nil).Once()
+
+		require.ErrorIs(t, cl.SnapAllocated(ctx, snap, 0, collectRanges(t, new([]sentRanges))), context.Canceled)
 	})
 
 	t.Run("send fails", func(t *testing.T) {
@@ -412,6 +587,7 @@ func TestSnapAllocated(t *testing.T) {
 		require.NoError(t, cl.SnapAllocated(context.Background(), snap, 0, collectRanges(t, new([]sentRanges))))
 		require.NotNil(t, hook.LastEntry())
 		assert.Equal(t, logrus.ErrorLevel, hook.LastEntry().Level)
+		assert.True(t, cl.claimCbtSnapshot(snap), "the claim is released")
 	})
 
 	t.Run("session already gone at the finish", func(t *testing.T) {
@@ -509,42 +685,41 @@ func TestSnapAllocated(t *testing.T) {
 		err    error
 		want   func(t *testing.T, err error)
 		finish bool
+		// kept: the snapshot stays claimed after a start without an answer.
+		kept bool
 	}{
-		{"start: busy", apiCallError(lapiconsts.FailInUse), func(t *testing.T, err error) {
-			var busy *CbtSessionBusyError
-
-			require.ErrorAs(t, err, &busy)
-		}, false},
 		{"start: CBT not supported", apiCallError(lapiconsts.FailCbtNotSupported), func(t *testing.T, err error) {
 			var unavailable *CbtUnavailableError
 
 			require.ErrorAs(t, err, &unavailable)
-		}, true},
+		}, true, false},
 		// LINSTOR may keep a session after an error, if its own cleanup failed.
 		{"start: node not connected", apiCallError(lapiconsts.FailNotConnected), func(t *testing.T, err error) {
 			require.ErrorIs(t, err, lapi.ApiCallRcErr(lapiconsts.FailNotConnected))
-		}, true},
+		}, true, false},
 		{"start: 404", lapi.NotFoundError, func(t *testing.T, err error) {
 			require.Error(t, err)
 			assert.NotErrorIs(t, err, lapi.NotFoundError, "the snapshot was just found, so this is not NOT_FOUND")
-		}, true},
+		}, true, false},
+		// An error status without a LINSTOR body comes from a proxy: LINSTOR may
+		// still be starting the session, so it is not finished.
 		{"start: server error without body", io.EOF, func(t *testing.T, err error) {
 			require.ErrorIs(t, err, io.EOF)
-		}, true},
+		}, false, true},
 		{"start: full backup required", apiCallError(lapiconsts.FailCbtFullBackupRequired), func(t *testing.T, err error) {
 			var unavailable *CbtUnavailableError
 
 			require.ErrorAs(t, err, &unavailable)
-		}, false},
+		}, false, false},
 		{"start: request never sent", &url.Error{Op: "Post", URL: "http://linstor", Err: &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}}, func(t *testing.T, err error) {
 			require.ErrorIs(t, err, syscall.ECONNREFUSED)
-		}, false},
+		}, false, false},
 		{"start: connection lost after sending", &url.Error{Op: "Post", URL: "http://linstor", Err: &net.OpError{Op: "read", Err: syscall.ECONNRESET}}, func(t *testing.T, err error) {
 			require.Error(t, err)
-		}, true},
+		}, false, true},
 		{"start: no answer", context.DeadlineExceeded, func(t *testing.T, err error) {
 			require.ErrorIs(t, err, context.DeadlineExceeded)
-		}, true},
+		}, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -553,11 +728,12 @@ func TestSnapAllocated(t *testing.T) {
 			m.EXPECT().StartCbtSession(mock.Anything, "res", "snap", "n1").Return(lapi.CbtSession{}, tc.err).Once()
 
 			if tc.finish {
-				// LINSTOR may have started the session after the client gave up.
+				// LINSTOR keeps a session if its own cleanup failed.
 				m.EXPECT().FinishCbtSession(mock.Anything, "res", "snap").Return(nil).Once()
 			}
 
 			tc.want(t, cl.SnapAllocated(context.Background(), snap, 0, collectRanges(t, new([]sentRanges))))
+			assert.Equal(t, !tc.kept, cl.claimCbtSnapshot(snap), "the snapshot is claimed only after a start without an answer")
 		})
 	}
 
@@ -569,10 +745,10 @@ func TestSnapAllocated(t *testing.T) {
 		logger, hook := logtest.NewNullLogger()
 		cl.log = logger.WithField("test", t.Name())
 
-		m.EXPECT().StartCbtSession(mock.Anything, "res", "snap", "n1").Return(lapi.CbtSession{}, context.DeadlineExceeded).Once()
+		m.EXPECT().StartCbtSession(mock.Anything, "res", "snap", "n1").Return(lapi.CbtSession{}, apiCallError(lapiconsts.FailNotConnected)).Once()
 		m.EXPECT().FinishCbtSession(mock.Anything, "res", "snap").Return(errors.New("cannot delete temporary resource")).Once()
 
-		require.ErrorIs(t, cl.SnapAllocated(context.Background(), snap, 0, collectRanges(t, new([]sentRanges))), context.DeadlineExceeded)
+		require.ErrorIs(t, cl.SnapAllocated(context.Background(), snap, 0, collectRanges(t, new([]sentRanges))), lapi.ApiCallRcErr(lapiconsts.FailNotConnected))
 		require.NotNil(t, hook.LastEntry())
 		assert.Equal(t, logrus.ErrorLevel, hook.LastEntry().Level)
 	})
@@ -580,12 +756,13 @@ func TestSnapAllocated(t *testing.T) {
 	t.Run("restart gets no answer", func(t *testing.T) {
 		t.Parallel()
 
-		// One finish for the broken session, one for the session LINSTOR may
-		// still start; the deferred finish must not add a third.
+		// One finish for the broken session. The session LINSTOR may still
+		// start is left to a later request; the deferred finish must not race
+		// with it.
 		cl, m := cbtSnapshotClient(t)
 		m.EXPECT().StartCbtSession(mock.Anything, "res", "snap", "n1").Return(lapi.CbtSession{}, nil).Once()
 		m.EXPECT().GetCbtExtents(mock.Anything, "res", "snap", 0, extentsOpts(0, zero)).Return(lapi.CbtExtents{}, lapi.NotFoundError).Once()
-		m.EXPECT().FinishCbtSession(mock.Anything, "res", "snap").Return(nil).Twice()
+		m.EXPECT().FinishCbtSession(mock.Anything, "res", "snap").Return(nil).Once()
 		m.EXPECT().StartCbtSession(mock.Anything, "res", "snap", "n1").Return(lapi.CbtSession{}, context.DeadlineExceeded).Once()
 
 		require.ErrorIs(t, cl.SnapAllocated(context.Background(), snap, 0, collectRanges(t, new([]sentRanges))), context.DeadlineExceeded)

@@ -36,6 +36,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	lapiconsts "github.com/LINBIT/golinstor"
@@ -82,6 +83,14 @@ type Linstor struct {
 	pollInterval   time.Duration
 	// nodeSchedulable reports whether new pods can be scheduled on a node.
 	nodeSchedulable func(ctx context.Context, node string) (bool, error)
+	// cbtClaims holds the LINSTOR snapshots, as "resource/snapshot", that a
+	// request of this process may have a CBT session on. LINSTOR does not know
+	// who opened a session, so a session on an unclaimed snapshot is treated as
+	// left behind by a previous process and finished, also one of another
+	// controller replica or one opened with the LINSTOR client. The value is
+	// the zero time for a running request, or the time until which a start
+	// without an answer keeps the claim.
+	cbtClaims sync.Map
 }
 
 // NewLinstor returns a high-level linstor client for CSI applications to interact with
@@ -1754,11 +1763,28 @@ func (s *Linstor) SnapDelete(ctx context.Context, snap *volume.SnapshotId) error
 		return fmt.Errorf("failed to remove snapshot: %w", err)
 	}
 
-	err = s.client.Resources.DeleteSnapshot(ctx, snap.SourceName, snap.SnapshotName, &lapi.SnapshotDeleteOpts{
+	deleteOpts := &lapi.SnapshotDeleteOpts{
 		// Delete the resource definition along with its last snapshot, without a client-side
 		// check-then-delete race.
 		DeleteEmptyResourceDefinition: true,
-	})
+	}
+
+	err = s.client.Resources.DeleteSnapshot(ctx, snap.SourceName, snap.SnapshotName, deleteOpts)
+	if errors.Is(err, lapi.ApiCallRcErr(lapiconsts.FailInUse)) && s.claimCbtSnapshot(snap) {
+		// A stale CBT session may block it. Without one (404), something else
+		// uses the snapshot and the error stands.
+		switch ferr := s.finishCbtSession(ctx, snap); {
+		case ferr == nil:
+			log.Warn("finished a stale CBT session")
+
+			err = s.client.Resources.DeleteSnapshot(ctx, snap.SourceName, snap.SnapshotName, deleteOpts)
+		case nil404(ferr) != nil:
+			log.WithError(ferr).Warn("failed to finish stale CBT session")
+		}
+
+		s.releaseCbtSnapshot(snap)
+	}
+
 	if nil404(err) != nil {
 		return fmt.Errorf("failed to remove snapshot: %w", err)
 	}

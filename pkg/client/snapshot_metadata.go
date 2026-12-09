@@ -22,6 +22,9 @@ const (
 	// depend on the max_results of a SnapshotMetadata request, which the driver
 	// applies when it splits the ranges into responses.
 	cbtPageSize = 10000
+	// cbtStartTimeout bounds starting a CBT session, which copies a thick
+	// snapshot. It is the sidecar's default limit for a whole request.
+	cbtStartTimeout = 10 * time.Minute
 	// cbtFinishTimeout bounds closing a CBT session, which also runs after the
 	// request was cancelled.
 	cbtFinishTimeout = 2 * time.Minute
@@ -97,18 +100,46 @@ func (s *Linstor) snapRanges(ctx context.Context, snap *volume.SnapshotId, mode 
 		return err
 	}
 
+	if !s.claimCbtSnapshot(snap) {
+		return &CbtSessionBusyError{Snapshot: snap.String()}
+	}
+
+	defer s.releaseCbtSnapshot(snap)
+
 	node, err := s.cbtSessionNode(ctx, snap)
 	if err != nil {
 		return err
 	}
 
-	if err := s.startCbtSession(ctx, snap, node); err != nil {
+	err = s.startCbtSession(ctx, snap, node)
+
+	var busy *CbtSessionBusyError
+	if errors.As(err, &busy) {
+		// Stale, see cbtClaims: finish it and start once more. A 404 means the
+		// session was finished in between; the client retries.
+		if ferr := s.finishCbtSession(ctx, snap); ferr != nil {
+			if nil404(ferr) != nil {
+				s.log.WithError(ferr).WithField("snapshot", snap.String()).Warn("failed to finish stale CBT session")
+			}
+
+			return err
+		}
+
+		s.log.WithField("snapshot", snap.String()).Warn("finished a stale CBT session")
+
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		err = s.startCbtSession(ctx, snap, node)
+	}
+
+	if err != nil {
 		return err
 	}
 
 	// open is true while the session is ours to finish. After a failed start,
-	// startCbtSession has already decided that. LINSTOR has one session per
-	// snapshot and no owner, so this is best effort.
+	// startCbtSession has already decided that.
 	open := true
 
 	defer func() {
@@ -286,17 +317,27 @@ func (s *Linstor) cbtSessionNode(ctx context.Context, snap *volume.SnapshotId) (
 	return "", &CbtNodeUnavailableError{Snapshot: snap.String(), Nodes: nodes}
 }
 
+// startCbtSession starts a CBT session on the snapshot. The caller must hold
+// the snapshot's claim, see claimCbtSnapshot.
 func (s *Linstor) startCbtSession(ctx context.Context, snap *volume.SnapshotId, node string) error {
-	_, err := s.client.Resources.StartCbtSession(ctx, snap.SourceName, snap.SnapshotName, node)
+	// LINSTOR goes on with a start after its client went away, and a finish
+	// sent before the start answered races with it. So wait for the answer
+	// even when ctx is cancelled.
+	startCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cbtStartTimeout)
+	defer cancel()
+
+	_, err := s.client.Resources.StartCbtSession(startCtx, snap.SourceName, snap.SnapshotName, node)
 	if err == nil {
 		return nil
 	}
 
-	var opErr *net.OpError
+	var (
+		opErr  *net.OpError
+		apiErr lapi.ApiCallError
+	)
 
 	switch {
 	case errors.Is(err, lapi.ApiCallRcErr(lapiconsts.FailInUse)):
-		// The session belongs to another caller.
 		return &CbtSessionBusyError{Snapshot: snap.String()}
 	case errors.Is(err, lapi.ApiCallRcErr(lapiconsts.FailCbtFullBackupRequired)):
 		// Checked before LINSTOR records a session.
@@ -304,12 +345,17 @@ func (s *Linstor) startCbtSession(ctx context.Context, snap *volume.SnapshotId, 
 	case errors.As(err, &opErr) && opErr.Op == "dial":
 		// The request never reached LINSTOR.
 		return fmt.Errorf("failed to start CBT session on snapshot %s: %w", snap, err)
+	case !errors.As(err, &apiErr) && !errors.Is(err, lapi.NotFoundError):
+		// LINSTOR did not say how the start ended, so it may still be running.
+		// Keep the snapshot claimed for a while, so that no request takes
+		// that session for a stale one.
+		s.cbtClaims.Store(cbtClaimKey(snap), time.Now().Add(cbtStartTimeout))
+
+		return fmt.Errorf("failed to start CBT session on snapshot %s: %w", snap, err)
 	}
 
 	// LINSTOR records the session before it creates the temporary resource and
-	// keeps it if its cleanup fails, and without an answer it may still create
-	// it. If that start had failed with FAIL_IN_USE, this closes another
-	// caller's session, which that caller restarts once.
+	// keeps it if its cleanup fails.
 	if ferr := nil404(s.finishCbtSession(ctx, snap)); ferr != nil {
 		s.log.WithError(ferr).WithField("snapshot", snap.String()).Error("failed to finish CBT session")
 	}
@@ -324,6 +370,31 @@ func (s *Linstor) startCbtSession(ctx context.Context, snap *volume.SnapshotId, 
 	}
 
 	return fmt.Errorf("failed to start CBT session on snapshot %s: %w", snap, err)
+}
+
+// claimCbtSnapshot claims the snapshot for a request of this process and
+// returns false if it is claimed already. Volumes of a consistency group share
+// their LINSTOR snapshot and so its session.
+func (s *Linstor) claimCbtSnapshot(snap *volume.SnapshotId) bool {
+	held, loaded := s.cbtClaims.LoadOrStore(cbtClaimKey(snap), time.Time{})
+	if !loaded {
+		return true
+	}
+
+	// A claim kept after a start without an answer ends at its time.
+	until := held.(time.Time)
+
+	return !until.IsZero() && time.Now().After(until) && s.cbtClaims.CompareAndSwap(cbtClaimKey(snap), held, time.Time{})
+}
+
+// releaseCbtSnapshot releases the claim of a request, but not one kept after a
+// start without an answer.
+func (s *Linstor) releaseCbtSnapshot(snap *volume.SnapshotId) {
+	s.cbtClaims.CompareAndDelete(cbtClaimKey(snap), time.Time{})
+}
+
+func cbtClaimKey(snap *volume.SnapshotId) string {
+	return snap.SourceName + "/" + snap.SnapshotName
 }
 
 // finishCbtSession closes the session with a context of its own, so it also
