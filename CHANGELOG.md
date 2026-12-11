@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is being deleted or belongs to another volume of a consistency group.
 - Volume stats for raw block volumes report the size of the device instead of the
   usage of the file system that holds the device node.
+- Listing snapshots no longer reports a snapshot that is still being uploaded to S3 as ready with size 0, and
+  lists S3 backups that failed, are still being shipped or are missing their base backup as not ready to use.
 
 ## [1.13.4] - 2026-12-07
 
