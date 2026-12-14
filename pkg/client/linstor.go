@@ -3309,12 +3309,12 @@ func (s *Linstor) ControllerExpand(ctx context.Context, vol *volume.Info) error 
 		return fmt.Errorf("failed to get volume definition '%s' for resize: %w", &vol.ID, err)
 	}
 
-	if volumeDefinitionModify.SizeKib == volumeDefinition.SizeKib {
-		return nil
-	}
+	// A volume that is already at least as large as requested needs no resize. Report its actual size, so the CO
+	// sees the real capacity, for example after a user lowered the PVC request to recover from a failed expansion.
+	if volumeDefinitionModify.SizeKib <= volumeDefinition.SizeKib {
+		vol.DeviceBytes[vol.VolumeNumber] = int64(volumeDefinition.SizeKib) * KiB
 
-	if volumeDefinitionModify.SizeKib < volumeDefinition.SizeKib {
-		return fmt.Errorf("storage only support expand does not support reduce.volumeInfo: %v old: %d, new: %d", vol, volumeDefinition.SizeKib, volumeDefinitionModify.SizeKib)
+		return nil
 	}
 
 	err = s.client.ResourceDefinitions.ModifyVolumeDefinition(ctx, vol.ResourceName, vol.VolumeNumber, volumeDefinitionModify)
