@@ -1538,3 +1538,61 @@ func TestLinstor_ListSnapsWithS3Backups(t *testing.T) {
 	assert.True(t, got["snap-restoring"].ReadyToUse)
 	assert.False(t, got["snap-no-base"].ReadyToUse)
 }
+
+func TestLinstor_ControllerExpand(t *testing.T) {
+	testcases := []struct {
+		name         string
+		currentKiB   uint64
+		requestedKiB uint64
+		expectModify bool
+		expectedSize int64
+	}{
+		{
+			name:         "expands a smaller volume",
+			currentKiB:   1 << 20,
+			requestedKiB: 2 << 20,
+			expectModify: true,
+			expectedSize: 2 << 30,
+		},
+		{
+			name:         "volume already at the requested size",
+			currentKiB:   2 << 20,
+			requestedKiB: 2 << 20,
+			expectedSize: 2 << 30,
+		},
+		{
+			name:         "volume already larger than requested",
+			currentKiB:   3 << 20,
+			requestedKiB: 2 << 20,
+			expectedSize: 3 << 30,
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := mocks.ResourceDefinitionProvider{}
+
+			m.EXPECT().GetVolumeDefinition(mock.Anything, ExampleResourceID, 0).Return(lapi.VolumeDefinition{
+				SizeKib: tc.currentKiB,
+			}, nil)
+
+			if tc.expectModify {
+				m.EXPECT().ModifyVolumeDefinition(mock.Anything, ExampleResourceID, 0, lapi.VolumeDefinitionModify{
+					SizeKib: tc.requestedKiB,
+				}).Return(nil)
+			}
+
+			cl := Linstor{client: &lc.HighLevelClient{Client: &lapi.Client{ResourceDefinitions: &m}}, log: logrus.WithField("test", t.Name())}
+
+			vol := &volume.Info{
+				ID:          volume.ID{ResourceName: ExampleResourceID},
+				DeviceBytes: map[int]int64{0: int64(tc.requestedKiB) * KiB},
+			}
+
+			err := cl.ControllerExpand(context.Background(), vol)
+			assert.NoError(t, err)
+			assert.Equal(t, tc.expectedSize, vol.Size())
+			m.AssertExpectations(t)
+		})
+	}
+}

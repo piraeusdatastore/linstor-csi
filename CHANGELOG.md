@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   usage of the file system that holds the device node.
 - Listing snapshots no longer reports a snapshot that is still being uploaded to S3 as ready with size 0, and
   lists S3 backups that failed, are still being shipped or are missing their base backup as not ready to use.
+- Expanding a volume that is already larger than the requested size succeeds and reports
+  the actual size, instead of failing with an error. This happens when a PVC request is
+  lowered to recover from a failed expansion.
 
 ## [1.13.4] - 2026-12-07
 
