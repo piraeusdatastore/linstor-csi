@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Expanding a volume that is already larger than the requested size succeeds and reports
   the actual size, instead of failing with an error. This happens when a PVC request is
   lowered to recover from a failed expansion.
+- Space separated StorageClass lists (`nodeList`, `clientList`, `storagePool`,
+  `replicasOnSame`, `replicasOnDifferent`, `layerList`) ignore extra whitespace. An empty
+  `nodeList` or `clientList` no longer switches the volume to manual placement.
 
 ## [1.13.4] - 2026-12-07
 

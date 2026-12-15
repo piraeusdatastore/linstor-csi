@@ -191,7 +191,7 @@ func NewParameters(params map[string]string, topologyPrefix string) (Parameters,
 
 		switch param {
 		case nodelist:
-			p.NodeList = strings.Split(v, " ")
+			p.NodeList = strings.Fields(v)
 		case layerlist:
 			l, err := ParseLayerList(v)
 			if err != nil {
@@ -200,9 +200,9 @@ func NewParameters(params map[string]string, topologyPrefix string) (Parameters,
 
 			p.LayerList = l
 		case replicasonsame:
-			p.ReplicasOnSame = maybeAddTopologyPrefix(topologyPrefix, strings.Split(v, " ")...)
+			p.ReplicasOnSame = maybeAddTopologyPrefix(topologyPrefix, strings.Fields(v)...)
 		case replicasondifferent:
-			p.ReplicasOnDifferent = maybeAddTopologyPrefix(topologyPrefix, strings.Split(v, " ")...)
+			p.ReplicasOnDifferent = maybeAddTopologyPrefix(topologyPrefix, strings.Fields(v)...)
 		case xreplicasondifferent:
 			v, err := ParseXReplicasOnDifferent(topologyPrefix, v)
 			if err != nil {
@@ -211,7 +211,7 @@ func NewParameters(params map[string]string, topologyPrefix string) (Parameters,
 
 			p.XReplicasOnDifferent = v
 		case storagepool:
-			p.StoragePools = strings.Split(v, " ")
+			p.StoragePools = strings.Fields(v)
 		case disklessstoragepool:
 			p.DisklessStoragePool = v
 		case autoplace, placementcount:
@@ -250,7 +250,7 @@ func NewParameters(params map[string]string, topologyPrefix string) (Parameters,
 
 			p.AllowRemoteVolumeAccess = policy
 		case clientlist:
-			p.ClientList = strings.Split(v, " ")
+			p.ClientList = strings.Fields(v)
 		case placementpolicy:
 			policy, err := topology.PlacementPolicyString(v)
 			if err != nil {
@@ -456,8 +456,12 @@ func IsSharedStorageSafe(layers []devicelayerkind.DeviceLayerKind) bool {
 
 // ParseLayerList returns a slice of LayerType from a string of space-separated layers.
 func ParseLayerList(s string) ([]devicelayerkind.DeviceLayerKind, error) {
-	list := strings.Split(s, " ")
-	layers := make([]devicelayerkind.DeviceLayerKind, 0)
+	list := strings.Fields(s)
+	if len(list) == 0 {
+		return nil, fmt.Errorf("empty layer list")
+	}
+
+	layers := make([]devicelayerkind.DeviceLayerKind, 0, len(list))
 	knownLayers := []devicelayerkind.DeviceLayerKind{
 		devicelayerkind.Drbd,
 		devicelayerkind.Storage,

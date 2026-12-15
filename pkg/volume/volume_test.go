@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/piraeusdatastore/linstor-csi/pkg/linstor"
+	"github.com/piraeusdatastore/linstor-csi/pkg/topology"
 	"github.com/piraeusdatastore/linstor-csi/pkg/volume"
 )
 
@@ -43,6 +44,50 @@ func TestNewParameters(t *testing.T) {
 	}, lc.NamespcAuxiliary)
 	assert.NoError(t, err)
 	assert.Equal(t, expected, generalProps.Properties)
+}
+
+func TestNewParametersListWhitespace(t *testing.T) {
+	t.Parallel()
+
+	params, err := volume.NewParameters(map[string]string{
+		"storagePool":         " pool1  pool2\n",
+		"replicasOnSame":      "zone\n",
+		"replicasOnDifferent": "rack  Aux/room",
+		"layerList":           "drbd  storage\n",
+	}, lc.NamespcAuxiliary)
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"pool1", "pool2"}, params.StoragePools)
+	assert.Equal(t, []string{"Aux/zone"}, params.ReplicasOnSame)
+	assert.Equal(t, []string{"Aux/rack", "Aux/room"}, params.ReplicasOnDifferent)
+	assert.Equal(t, []devicelayerkind.DeviceLayerKind{devicelayerkind.Drbd, devicelayerkind.Storage}, params.LayerList)
+	assert.Equal(t, int32(1), params.PlacementCount)
+
+	manual, err := volume.NewParameters(map[string]string{
+		"nodeList":   "node-a  node-b ",
+		"clientList": "\tnode-c",
+	}, lc.NamespcAuxiliary)
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"node-a", "node-b"}, manual.NodeList)
+	assert.Equal(t, []string{"node-c"}, manual.ClientList)
+
+	// Empty lists, e.g. from a templated StorageClass, must not switch to manual placement or add empty entries.
+	empty, err := volume.NewParameters(map[string]string{
+		"nodeList":            "",
+		"clientList":          " ",
+		"storagePool":         "",
+		"replicasOnDifferent": "",
+		"placementCount":      "2",
+	}, lc.NamespcAuxiliary)
+	assert.NoError(t, err)
+	assert.Empty(t, empty.NodeList)
+	assert.Empty(t, empty.ClientList)
+	assert.Empty(t, empty.StoragePools)
+	assert.Empty(t, empty.ReplicasOnDifferent)
+	assert.Equal(t, int32(2), empty.PlacementCount)
+	assert.NotEqual(t, topology.Manual, empty.PlacementPolicy)
+
+	_, err = volume.NewParameters(map[string]string{"layerList": " "}, lc.NamespcAuxiliary)
+	assert.Error(t, err)
 }
 
 func TestDisklessFlag(t *testing.T) {
