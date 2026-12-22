@@ -1768,3 +1768,82 @@ func TestSnapDeleteRemovesCbtBase(t *testing.T) {
 		assert.Equal(t, logrus.WarnLevel, hook.LastEntry().Level)
 	})
 }
+
+func TestSnapDeleteFinishesCbtSession(t *testing.T) {
+	t.Parallel()
+
+	snap := &volume.SnapshotId{Type: volume.SnapshotTypeInCluster, SourceName: "res", SnapshotName: "snap"}
+	inUse := apiCallError(lapiconsts.FailInUse)
+
+	t.Run("session left open", func(t *testing.T) {
+		t.Parallel()
+
+		// Whoever opened the session, it is finished with the snapshot.
+		cl, rm, rd := cbtBaseClient(t)
+		logger, hook := logtest.NewNullLogger()
+		cl.log = logger.WithField("test", t.Name())
+
+		rd.EXPECT().Get(mock.Anything, "res").Return(lapi.ResourceDefinition{Name: "res", ResourceGroupName: "DfltRscGrp"}, nil).Once()
+		rm.EXPECT().DeleteSnapshot(mock.Anything, "res", "snap", mock.Anything).Return(inUse).Once()
+		rm.EXPECT().FinishCbtSession(mock.Anything, "res", "snap").Return(nil).Once()
+		rm.EXPECT().DeleteSnapshot(mock.Anything, "res", "snap", mock.Anything).Return(nil).Once()
+
+		require.NoError(t, cl.SnapDelete(context.Background(), snap))
+		require.NotNil(t, hook.LastEntry())
+		assert.Equal(t, logrus.WarnLevel, hook.LastEntry().Level)
+	})
+
+	t.Run("still in use after the finish", func(t *testing.T) {
+		t.Parallel()
+
+		cl, rm, rd := cbtBaseClient(t)
+		rd.EXPECT().Get(mock.Anything, "res").Return(lapi.ResourceDefinition{Name: "res", ResourceGroupName: "DfltRscGrp"}, nil).Once()
+		rm.EXPECT().DeleteSnapshot(mock.Anything, "res", "snap", mock.Anything).Return(inUse).Once()
+		rm.EXPECT().FinishCbtSession(mock.Anything, "res", "snap").Return(nil).Once()
+		rm.EXPECT().DeleteSnapshot(mock.Anything, "res", "snap", mock.Anything).Return(inUse).Once()
+
+		require.ErrorIs(t, cl.SnapDelete(context.Background(), snap), lapi.ApiCallRcErr(lapiconsts.FailInUse))
+	})
+
+	t.Run("in use without a session", func(t *testing.T) {
+		t.Parallel()
+
+		// Shipping or cloning keeps the snapshot busy: the error stands.
+		cl, rm, rd := cbtBaseClient(t)
+		rd.EXPECT().Get(mock.Anything, "res").Return(lapi.ResourceDefinition{Name: "res", ResourceGroupName: "DfltRscGrp"}, nil).Once()
+		rm.EXPECT().DeleteSnapshot(mock.Anything, "res", "snap", mock.Anything).Return(inUse).Once()
+		rm.EXPECT().FinishCbtSession(mock.Anything, "res", "snap").Return(lapi.NotFoundError).Once()
+
+		require.ErrorIs(t, cl.SnapDelete(context.Background(), snap), lapi.ApiCallRcErr(lapiconsts.FailInUse))
+	})
+
+	t.Run("session cannot be finished", func(t *testing.T) {
+		t.Parallel()
+
+		cl, rm, rd := cbtBaseClient(t)
+		logger, hook := logtest.NewNullLogger()
+		cl.log = logger.WithField("test", t.Name())
+
+		rd.EXPECT().Get(mock.Anything, "res").Return(lapi.ResourceDefinition{Name: "res", ResourceGroupName: "DfltRscGrp"}, nil).Once()
+		rm.EXPECT().DeleteSnapshot(mock.Anything, "res", "snap", mock.Anything).Return(inUse).Once()
+		rm.EXPECT().FinishCbtSession(mock.Anything, "res", "snap").Return(inUse).Once()
+
+		require.ErrorIs(t, cl.SnapDelete(context.Background(), snap), lapi.ApiCallRcErr(lapiconsts.FailInUse))
+		require.NotNil(t, hook.LastEntry())
+		assert.Equal(t, logrus.WarnLevel, hook.LastEntry().Level)
+	})
+
+	t.Run("session of a request of this process", func(t *testing.T) {
+		t.Parallel()
+
+		// The deletion is retried once the request is done with it.
+		cl, rm, rd := cbtBaseClient(t)
+		cl.cbtSessions = map[string]*cbtSession{"res/snap": {users: 1}}
+
+		rd.EXPECT().Get(mock.Anything, "res").Return(lapi.ResourceDefinition{Name: "res", ResourceGroupName: "DfltRscGrp"}, nil).Once()
+		rm.EXPECT().DeleteSnapshot(mock.Anything, "res", "snap", mock.Anything).Return(inUse).Once()
+
+		require.ErrorIs(t, cl.SnapDelete(context.Background(), snap), lapi.ApiCallRcErr(lapiconsts.FailInUse))
+		assert.Equal(t, 1, cbtSessionUsers(cl, snap))
+	})
+}

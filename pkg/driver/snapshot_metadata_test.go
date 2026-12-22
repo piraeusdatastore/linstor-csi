@@ -435,6 +435,50 @@ func TestCreateSnapshotWithoutCbtSupport(t *testing.T) {
 	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
 }
 
+func TestDeleteSnapshotWithCbtSession(t *testing.T) {
+	t.Parallel()
+
+	// The CSI spec asks for FAILED_PRECONDITION while the snapshot is in use,
+	// here by a CBT session that cannot be finished.
+	for _, tc := range []struct {
+		name   string
+		delete func(d *Driver) error
+	}{
+		{"snapshot", func(d *Driver) error {
+			_, err := d.DeleteSnapshot(t.Context(), &csi.DeleteSnapshotRequest{SnapshotId: cbtSnapshotID})
+			return err
+		}},
+		{"group snapshot", func(d *Driver) error {
+			_, err := d.DeleteVolumeGroupSnapshot(t.Context(), &csi.DeleteVolumeGroupSnapshotRequest{GroupSnapshotId: cbtSnapshotID})
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			rm := mocks.NewResourceProvider(t)
+			rd := mocks.NewResourceDefinitionProvider(t)
+
+			cl, err := client.NewLinstor(client.APIClient(&lc.HighLevelClient{Client: &lapi.Client{Resources: rm, ResourceDefinitions: rd}}))
+			require.NoError(t, err)
+
+			d, err := NewDriver(cl)
+			require.NoError(t, err)
+
+			rm.EXPECT().GetSnapshot(mock.Anything, "res", "snap").Return(lapi.Snapshot{
+				Name: "snap", ResourceName: "res", Flags: []string{lapiconsts.FlagSuccessful, lapiconsts.FlagCbt},
+				Snapshots:         []lapi.SnapshotNode{{SnapshotName: "snap", NodeName: "n1"}},
+				VolumeDefinitions: []lapi.SnapshotVolumeDefinition{{VolumeNumber: 0}},
+			}, nil).Once()
+			rd.EXPECT().Get(mock.Anything, "res").Return(lapi.ResourceDefinition{Name: "res"}, nil).Once()
+			rm.EXPECT().DeleteSnapshot(mock.Anything, "res", "snap", mock.Anything).Return(lapi.ApiCallRcErr(lapiconsts.FailInUse)).Once()
+			rm.EXPECT().FinishCbtSession(mock.Anything, "res", "snap").Return(lapi.ApiCallRcErr(lapiconsts.FailInUse)).Once()
+
+			assert.Equal(t, codes.FailedPrecondition, status.Code(tc.delete(d)))
+		})
+	}
+}
+
 // deltaStream records the responses of a GetMetadataDelta call.
 type deltaStream struct {
 	grpc.ServerStream

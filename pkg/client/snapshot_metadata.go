@@ -269,7 +269,7 @@ func (s *Linstor) startCbtSession(ctx context.Context, snap *volume.SnapshotId, 
 	}
 
 	// LINSTOR cleans up after a failed start. If the answer got lost, the
-	// session is left to Cbt/SessionIdleTimeout.
+	// session is left to Cbt/SessionIdleTimeout or SnapDelete.
 	return "", fmt.Errorf("failed to start CBT session on snapshot %s: %w", snap, err)
 }
 
@@ -393,6 +393,17 @@ func (s *Linstor) forgetCbtSession(snap *volume.SnapshotId, sess *cbtSession) {
 	if s.cbtSessions[cbtSessionKey(snap)] == sess {
 		delete(s.cbtSessions, cbtSessionKey(snap))
 	}
+}
+
+// cbtSessionInUse reports whether a request of this process uses a CBT session
+// on the snapshot that is not known to be lost.
+func (s *Linstor) cbtSessionInUse(snap *volume.SnapshotId) bool {
+	s.cbtMu.Lock()
+	defer s.cbtMu.Unlock()
+
+	_, ok := s.cbtSessions[cbtSessionKey(snap)]
+
+	return ok
 }
 
 func cbtSessionKey(snap *volume.SnapshotId) string {

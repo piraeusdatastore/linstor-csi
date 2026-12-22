@@ -87,7 +87,7 @@ type Linstor struct {
 	cbtMu sync.Mutex
 	// cbtSessions holds the CBT sessions this process started, by
 	// "resource/snapshot". Sessions of other callers are left to
-	// Cbt/SessionIdleTimeout.
+	// Cbt/SessionIdleTimeout or SnapDelete.
 	cbtSessions map[string]*cbtSession
 }
 
@@ -1761,11 +1761,26 @@ func (s *Linstor) SnapDelete(ctx context.Context, snap *volume.SnapshotId) error
 		return fmt.Errorf("failed to remove snapshot: %w", err)
 	}
 
-	err = s.client.Resources.DeleteSnapshot(ctx, snap.SourceName, snap.SnapshotName, &lapi.SnapshotDeleteOpts{
+	deleteOpts := &lapi.SnapshotDeleteOpts{
 		// Delete the resource definition along with its last snapshot, without a client-side
 		// check-then-delete race.
 		DeleteEmptyResourceDefinition: true,
-	})
+	}
+
+	err = s.client.Resources.DeleteSnapshot(ctx, snap.SourceName, snap.SnapshotName, deleteOpts)
+	if errors.Is(err, lapi.ApiCallRcErr(lapiconsts.FailInUse)) && !s.cbtSessionInUse(snap) {
+		// Another replica or the LINSTOR client may have left a CBT session
+		// open. A 404 means that something else uses the snapshot.
+		switch ferr := s.finishCbtSession(ctx, snap); {
+		case ferr == nil:
+			log.Warn("finished a CBT session left open on the snapshot")
+
+			err = s.client.Resources.DeleteSnapshot(ctx, snap.SourceName, snap.SnapshotName, deleteOpts)
+		case nil404(ferr) != nil:
+			log.WithError(ferr).Warn("failed to finish CBT session on the snapshot")
+		}
+	}
+
 	if nil404(err) != nil {
 		return fmt.Errorf("failed to remove snapshot: %w", err)
 	}

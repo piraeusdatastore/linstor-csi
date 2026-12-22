@@ -1287,7 +1287,13 @@ func (d *Driver) DeleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequ
 		}
 
 		if err := d.linstorClient.SnapDelete(ctx, &snap.SnapshotId); err != nil {
-			return nil, status.Errorf(codes.Internal, "unable to delete snapshot %s: %v",
+			code := codes.Internal
+			if errors.Is(err, lapi.ApiCallRcErr(lc.FailInUse)) {
+				// For example a CBT session is open on it.
+				code = codes.FailedPrecondition
+			}
+
+			return nil, status.Errorf(code, "unable to delete snapshot %s: %v",
 				req.GetSnapshotId(), err)
 		}
 	}
@@ -1631,7 +1637,13 @@ func (d *Driver) DeleteVolumeGroupSnapshot(ctx context.Context, req *csi.DeleteV
 
 	for _, snap := range snaps {
 		if err := d.linstorClient.SnapDelete(ctx, &snap.SnapshotId); err != nil {
-			return nil, status.Errorf(codes.Internal, "unable to delete snapshot %s: %v", snap, err)
+			code := codes.Internal
+			if errors.Is(err, lapi.ApiCallRcErr(lc.FailInUse)) {
+				// For example a CBT session is open on it.
+				code = codes.FailedPrecondition
+			}
+
+			return nil, status.Errorf(code, "unable to delete snapshot %s: %v", snap, err)
 		}
 	}
 
