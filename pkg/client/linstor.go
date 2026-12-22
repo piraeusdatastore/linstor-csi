@@ -36,6 +36,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	lapiconsts "github.com/LINBIT/golinstor"
@@ -82,6 +83,12 @@ type Linstor struct {
 	pollInterval   time.Duration
 	// nodeSchedulable reports whether new pods can be scheduled on a node.
 	nodeSchedulable func(ctx context.Context, node string) (bool, error)
+	// cbtMu guards cbtSessions and cbtSession.users.
+	cbtMu sync.Mutex
+	// cbtSessions holds the CBT sessions this process started, by
+	// "resource/snapshot". Sessions of other callers are left to
+	// Cbt/SessionIdleTimeout.
+	cbtSessions map[string]*cbtSession
 }
 
 // NewLinstor returns a high-level linstor client for CSI applications to interact with
