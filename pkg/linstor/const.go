@@ -42,6 +42,19 @@ const (
 	// restoring a snapshot or cloning, so the marker alone can't tell a finished volume from a copy of one.
 	PropertyProvisioningCompletedFor = lc.NamespcAuxiliary + "/csi-provisioning-completed-for"
 
+	// PropertyCbtNamespace holds the changed block tracking records of a resource definition. A restored or
+	// cloned volume must not inherit them.
+	PropertyCbtNamespace = lc.NamespcAuxiliary + "/csi-cbt"
+
+	// PropertyCbtLast holds "<snapshot>/<CBT id>" of the last snapshot with changed block tracking that this
+	// plugin recorded for the resource.
+	PropertyCbtLast = PropertyCbtNamespace + "/last"
+
+	// PropertyCbtBasePrefix followed by a snapshot name holds "<snapshot>/<CBT id>" of the CBT snapshot taken
+	// before it. GetMetadataDelta needs it to check its base snapshot, which may already be deleted. The key is
+	// removed with the snapshot.
+	PropertyCbtBasePrefix = PropertyCbtNamespace + "/base/"
+
 	// PropertyCSIVolumeName tags a volume definition with its backing CSI volume (PV) name, marking a CG member.
 	PropertyCSIVolumeName = lc.NamespcAuxiliary + "/csi-volume-name"
 

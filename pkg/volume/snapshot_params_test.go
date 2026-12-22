@@ -70,6 +70,22 @@ func TestNewSnapshotParameters(t *testing.T) {
 			},
 		},
 		{
+			name: "in-cluster-with-cbt",
+			rawParameters: map[string]string{
+				linstor.SnapshotParameterNamespace + "/changed-block-tracking": "true",
+			},
+			expected: &volume.SnapshotParameters{Type: volume.SnapshotTypeInCluster, ChangedBlockTracking: true},
+		},
+		{
+			name: "s3-with-cbt",
+			rawParameters: map[string]string{
+				linstor.SnapshotParameterNamespace + "/type":                   "S3",
+				linstor.SnapshotParameterNamespace + "/remote-name":            "my-remote",
+				linstor.SnapshotParameterNamespace + "/changed-block-tracking": "true",
+			},
+			expectedErr: fmt.Sprintf("cannot use %s/changed-block-tracking with snapshots of type `S3`", linstor.SnapshotParameterNamespace),
+		},
+		{
 			name: "s3-invalid-max-increments",
 			rawParameters: map[string]string{
 				linstor.SnapshotParameterNamespace + "/type":           "S3",
