@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Cloning a volume into a larger one no longer fails against a controller that advertises a
+  REST API older than 1.29.1: the driver grows the clone after the copy instead of asking for the size.
 - Listing the snapshots of a volume page by page no longer stops early when a snapshot
   is being deleted or belongs to another volume of a consistency group.
 - Volume stats for raw block volumes report the size of the device instead of the
