@@ -45,6 +45,9 @@ const (
 type HighLevelClient struct {
 	*lapi.Client
 	PropertyNamespace string
+	// CloneVolumeSizes reports whether the controller reads volume_sizes in a clone request (REST API 1.29.1).
+	// Set by EnsureMinimumApiVersion. A server that advertises 1.29.0 may refuse the field instead of ignoring it.
+	CloneVolumeSizes bool
 }
 
 // EnsureMinimumApiVersion returns an error if the connected LINSTOR controller does not provide
@@ -55,10 +58,11 @@ func (c *HighLevelClient) EnsureMinimumApiVersion(ctx context.Context) error {
 		return fmt.Errorf("failed to fetch LINSTOR version: %w", err)
 	}
 
-	var major, minor int
+	var major, minor, patch int
 
-	_, err = fmt.Sscanf(version.RestApiVersion, "%d.%d", &major, &minor)
-	if err != nil {
+	// The patch number is optional: "1.29" parses as 1.29.0.
+	n, err := fmt.Sscanf(version.RestApiVersion, "%d.%d.%d", &major, &minor, &patch)
+	if n < 2 {
 		return fmt.Errorf("failed to parse LINSTOR REST API version '%s': %w", version.RestApiVersion, err)
 	}
 
@@ -66,6 +70,8 @@ func (c *HighLevelClient) EnsureMinimumApiVersion(ctx context.Context) error {
 		return fmt.Errorf("LINSTOR %s (REST API %s) is not supported: the driver requires REST API %d.%d or newer in the %d.x series, shipped with LINSTOR 1.35",
 			version.Version, version.RestApiVersion, MinimumRestApiMajor, MinimumRestApiMinor, MinimumRestApiMajor)
 	}
+
+	c.CloneVolumeSizes = minor > 29 || minor == 29 && patch >= 1
 
 	return nil
 }
