@@ -6,6 +6,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Changed block tracking for backups through the alpha CSI `SnapshotMetadata` service, for
+  snapshots of a VolumeSnapshotClass with `snap.linstor.csi.linbit.com/changed-block-tracking: "true"`.
+  Requires LINSTOR 1.36.0 and the external-snapshot-metadata sidecar.
+
+### Changed
+
+- `DeleteSnapshot` and `DeleteVolumeGroupSnapshot` return `FAILED_PRECONDITION` instead of `INTERNAL`
+  while LINSTOR reports the snapshot in use, e.g. by an open CBT session.
+
 ### Fixed
 
 - Listing the snapshots of a volume page by page no longer stops early when a snapshot

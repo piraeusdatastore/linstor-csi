@@ -29,6 +29,7 @@ type SnapshotParameters struct {
 	FullSnapshotAfter        time.Duration `json:"full-snapshot-after,omitempty"`
 	RemoteName               string        `json:"remote-name,omitempty"`
 	DeleteLocal              bool          `json:"delete-local,omitempty"`
+	ChangedBlockTracking     bool          `json:"changed-block-tracking,omitempty"`
 	S3Endpoint               string        `json:"s3-endpoint,omitempty"`
 	S3Bucket                 string        `json:"s3-bucket,omitempty"`
 	S3SigningRegion          string        `json:"s3-signing-region,omitempty"`
@@ -66,6 +67,13 @@ func NewSnapshotParameters(params, secrets map[string]string) (*SnapshotParamete
 			}
 
 			p.DeleteLocal = b
+		case "/changed-block-tracking":
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return nil, err
+			}
+
+			p.ChangedBlockTracking = b
 		case "/allow-incremental":
 			b, err := strconv.ParseBool(v)
 			if err != nil {
@@ -129,6 +137,11 @@ func NewSnapshotParameters(params, secrets map[string]string) (*SnapshotParamete
 		return nil, fmt.Errorf("cannot use %s/delete-local with in-cluster snapshots", linstor.SnapshotParameterNamespace)
 	}
 
+	// LINSTOR creates backups itself, without the flag.
+	if p.Type != SnapshotTypeInCluster && p.ChangedBlockTracking {
+		return nil, fmt.Errorf("cannot use %s/changed-block-tracking with snapshots of type `%s`", linstor.SnapshotParameterNamespace, p.Type)
+	}
+
 	p.S3AccessKey = secrets["access-key"]
 	p.S3SecretKey = secrets["secret-key"]
 
@@ -143,6 +156,7 @@ func (s *SnapshotParameters) String() string {
 		MaxIncrements:            s.MaxIncrements,
 		FullSnapshotAfter:        s.FullSnapshotAfter,
 		RemoteName:               s.RemoteName,
+		ChangedBlockTracking:     s.ChangedBlockTracking,
 		S3Endpoint:               s.S3Endpoint,
 		S3Bucket:                 s.S3Bucket,
 		S3SigningRegion:          s.S3SigningRegion,
