@@ -27,10 +27,12 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	lapiconsts "github.com/LINBIT/golinstor"
 	lapi "github.com/LINBIT/golinstor/client"
+	"github.com/LINBIT/golinstor/clonestatus"
 	"github.com/LINBIT/golinstor/devicelayerkind"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/sirupsen/logrus"
@@ -174,6 +176,87 @@ func TestLinstor_waitSnapshotResourcesRestored(t *testing.T) {
 		cancel()
 
 		err := cl.waitSnapshotResourcesRestored(ctx, ExampleResourceID)
+		assert.ErrorIs(t, err, context.Canceled)
+	})
+}
+
+func TestLinstor_waitCloneComplete(t *testing.T) {
+	t.Parallel()
+
+	const source, target = "source", "target"
+
+	cloning := lapi.ResourceDefinitionCloneStatus{Status: clonestatus.Cloning}
+	complete := lapi.ResourceDefinitionCloneStatus{Status: clonestatus.Complete}
+
+	testcases := []struct {
+		name string
+		// checks is the number of times LINSTOR still reports the clone as in progress.
+		checks   int
+		expected time.Duration
+	}{
+		{name: "completes right after the request", checks: 0, expected: 250 * time.Millisecond},
+		{name: "backs off", checks: 3, expected: 3750 * time.Millisecond},
+		{name: "checks at the end of the first poll interval", checks: 4, expected: 5 * time.Second},
+		{name: "continues at the poll interval", checks: 6, expected: 15 * time.Second},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				m := mocks.ResourceDefinitionProvider{}
+				if tc.checks > 0 {
+					m.EXPECT().CloneStatus(mock.Anything, source, target).Return(cloning, nil).Times(tc.checks)
+				}
+
+				m.EXPECT().CloneStatus(mock.Anything, source, target).Return(complete, nil).Once()
+				cl := Linstor{client: &lc.HighLevelClient{Client: &lapi.Client{ResourceDefinitions: &m}}, log: logrus.WithField("test", t.Name()), pollInterval: 5 * time.Second}
+
+				start := time.Now()
+				err := cl.waitCloneComplete(t.Context(), source, target, cloning)
+				assert.NoError(t, err)
+				assert.Equal(t, tc.expected, time.Since(start))
+				m.AssertExpectations(t)
+			})
+		})
+	}
+
+	t.Run("already complete", func(t *testing.T) {
+		t.Parallel()
+
+		m := mocks.ResourceDefinitionProvider{}
+		cl := Linstor{client: &lc.HighLevelClient{Client: &lapi.Client{ResourceDefinitions: &m}}, log: logrus.WithField("test", t.Name()), pollInterval: time.Hour}
+
+		err := cl.waitCloneComplete(t.Context(), source, target, complete)
+		assert.NoError(t, err)
+		m.AssertExpectations(t)
+	})
+
+	t.Run("status check fails", func(t *testing.T) {
+		t.Parallel()
+
+		errStatus := errors.New("status check failed")
+
+		m := mocks.ResourceDefinitionProvider{}
+		m.EXPECT().CloneStatus(mock.Anything, source, target).Return(lapi.ResourceDefinitionCloneStatus{}, errStatus).Once()
+		cl := Linstor{client: &lc.HighLevelClient{Client: &lapi.Client{ResourceDefinitions: &m}}, log: logrus.WithField("test", t.Name()), pollInterval: time.Millisecond}
+
+		err := cl.waitCloneComplete(t.Context(), source, target, cloning)
+		assert.ErrorIs(t, err, errStatus)
+		m.AssertExpectations(t)
+	})
+
+	t.Run("context cancelled", func(t *testing.T) {
+		t.Parallel()
+
+		m := mocks.ResourceDefinitionProvider{}
+		cl := Linstor{client: &lc.HighLevelClient{Client: &lapi.Client{ResourceDefinitions: &m}}, log: logrus.WithField("test", t.Name()), pollInterval: time.Hour}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		err := cl.waitCloneComplete(ctx, source, target, cloning)
 		assert.ErrorIs(t, err, context.Canceled)
 	})
 }

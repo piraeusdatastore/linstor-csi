@@ -6,6 +6,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Cloning a volume usually finishes a few seconds sooner: the driver checks the status of a
+  new clone more often in the first 5 seconds.
+
 ### Fixed
 
 - Listing the snapshots of a volume page by page no longer stops early when a snapshot

@@ -71,6 +71,10 @@ import (
 	"github.com/piraeusdatastore/linstor-csi/pkg/volume"
 )
 
+// initialClonePollInterval is the first wait between two checks of a clone. The waits double within the first poll
+// interval of the client.
+const initialClonePollInterval = 250 * time.Millisecond
+
 // Linstor is a high-level client for use with CSI.
 type Linstor struct {
 	log            *logrus.Entry
@@ -580,18 +584,10 @@ func (s *Linstor) Clone(ctx context.Context, vol, src *volume.Info, params *volu
 		}
 	}
 
-	for status.Status != clonestatus.Complete {
-		logger.Debug("clone in progress, waiting")
-
-		if err := s.waitPollInterval(ctx); err != nil {
-			return fmt.Errorf("waiting for clone of '%s': %w", vol.ResourceName, err)
-		}
-
-		status, err = s.client.ResourceDefinitions.CloneStatus(ctx, src.ResourceName, vol.ResourceName)
-		if err != nil {
-			logger.Debugf("clone status failed: %v", err)
-			return err
-		}
+	err = s.waitCloneComplete(ctx, src.ResourceName, vol.ResourceName, status)
+	if err != nil {
+		logger.Debugf("waiting for clone failed: %v", err)
+		return err
 	}
 
 	logger.Debug("reconcile volume definition for volume")
@@ -2121,12 +2117,53 @@ func (s *Linstor) waitSnapshotResourcesRestored(ctx context.Context, targetRD st
 	}
 }
 
+// waitCloneComplete waits until LINSTOR reports the clone of srcRD to targetRD as complete, starting from the last known
+// status. Most clones complete within moments of the clone request, so there are extra checks within the first poll
+// interval. The waits of that interval add up to it, so that no clone is noticed later than by polling at a fixed interval.
+func (s *Linstor) waitCloneComplete(ctx context.Context, srcRD, targetRD string, status lapi.ResourceDefinitionCloneStatus) error {
+	logger := s.log.WithFields(logrus.Fields{"source": srcRD, "target": targetRD})
+
+	interval := initialClonePollInterval
+	remaining := s.pollInterval
+
+	for status.Status != clonestatus.Complete {
+		logger.Debug("clone in progress, waiting")
+
+		next := min(interval, remaining)
+
+		if err := wait(ctx, next); err != nil {
+			return fmt.Errorf("waiting for clone of '%s': %w", targetRD, err)
+		}
+
+		interval *= 2
+		remaining -= next
+
+		if remaining == 0 {
+			interval, remaining = s.pollInterval, s.pollInterval
+		}
+
+		var err error
+
+		status, err = s.client.ResourceDefinitions.CloneStatus(ctx, srcRD, targetRD)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // waitPollInterval waits for the poll interval, returning early with the context error once the request ends.
 func (s *Linstor) waitPollInterval(ctx context.Context) error {
+	return wait(ctx, s.pollInterval)
+}
+
+// wait waits for the given duration, returning early with the context error once the context ends.
+func wait(ctx context.Context, d time.Duration) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-time.After(s.pollInterval):
+	case <-time.After(d):
 		return nil
 	}
 }
